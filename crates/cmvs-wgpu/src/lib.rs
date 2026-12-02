@@ -178,6 +178,64 @@ impl GpuFrame {
         .await?;
         self.finish_read_logical(&buffer, downsampled_on_gpu)
     }
+
+    /// Reads back the logical frame in a browser Worker without stranding WebGL2 fences.
+    ///
+    /// WebGPU resolves `map_async` directly via its Promise and wakes our future immediately.
+    /// On WebGL2 (`wgpu::Backend::Gl`), `gl.getSyncParameter(sync, SYNC_STATUS)` only
+    /// transitions to `SIGNALED` across browser macrotask boundaries, and `wgpu-core` only
+    /// fires `map_async` callbacks inside `device.poll(PollType::Poll)`. Yielding through
+    /// `yield_turn(delay_ms)` between polls drives WebGL2 completion with zero `clientWaitSync`
+    /// warnings and a bounded timeout so readback can never deadlock the Worker.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn read_async_with_yield<F, Fut>(&self, mut yield_turn: F) -> Result<RgbaImage>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        const MAX_POLL_ATTEMPTS: u32 = 1500;
+        let (buffer, downsampled_on_gpu) = self.begin_read_logical();
+        let state = Arc::new(Mutex::new((None, None::<std::task::Waker>)));
+        let callback = state.clone();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let mut state = callback.lock().expect("readback lock");
+                state.0 = Some(result);
+                let waker = state.1.take();
+                drop(state);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        for attempt in 0..MAX_POLL_ATTEMPTS {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            if let Some(result) = state.lock().expect("readback lock").0.take() {
+                result?;
+                return self.finish_read_logical(&buffer, downsampled_on_gpu);
+            }
+            let delay_ms = if attempt < 64 { 1 } else { 4 };
+            let mut delay = std::pin::pin!(yield_turn(delay_ms));
+            let ready = std::future::poll_fn(|cx| {
+                let mut guard = state.lock().expect("readback lock");
+                if let Some(result) = guard.0.take() {
+                    return std::task::Poll::Ready(Some(result));
+                }
+                guard.1 = Some(cx.waker().clone());
+                drop(guard);
+                match delay.as_mut().poll(cx) {
+                    std::task::Poll::Ready(()) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+            if let Some(result) = ready {
+                result?;
+                return self.finish_read_logical(&buffer, downsampled_on_gpu);
+            }
+        }
+        Err("GPU frame readback timed out".into())
+    }
     fn finish_read_logical(
         &self,
         buffer: &wgpu::Buffer,

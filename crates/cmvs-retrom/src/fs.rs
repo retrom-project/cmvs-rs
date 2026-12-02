@@ -22,6 +22,8 @@ mod bridge {
         pub fn host_operation(op: &str, path: &str, target: &str) -> Result<(), JsValue>;
         #[wasm_bindgen(js_name = cmvsNowMs)]
         pub fn host_now_ms() -> f64;
+        #[wasm_bindgen(js_name = cmvsYieldMs)]
+        pub async fn host_yield_ms(ms: u32);
     }
 
     pub fn host_error(error: JsValue) -> io::Error {
@@ -60,6 +62,11 @@ pub fn now_ms() -> u64 {
     } else {
         0
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn yield_ms(ms: u32) {
+    bridge::host_yield_ms(ms).await;
 }
 
 fn missing() -> io::Error {

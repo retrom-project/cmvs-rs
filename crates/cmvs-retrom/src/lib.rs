@@ -330,7 +330,12 @@ impl RetromCmvsEngine {
                         .as_ref()
                         .and_then(|gpu| gpu.frame.as_ref())
                         .ok_or_else(|| js_error("no completed GPU frame"))?;
-                    self.backend.frame = Some(frame.read_async().await.map_err(js_error)?);
+                    self.backend.frame = Some(
+                        frame
+                            .read_async_with_yield(fs::yield_ms)
+                            .await
+                            .map_err(js_error)?,
+                    );
                     continue;
                 }
                 if result == 1 && self.session.runtime.capture_due() {
@@ -345,7 +350,10 @@ impl RetromCmvsEngine {
                             .as_ref()
                             .or(gpu.frame.as_ref())
                             .ok_or_else(|| js_error("no completed GPU frame"))?;
-                        frame.read_async().await.map_err(js_error)?
+                        frame
+                            .read_async_with_yield(fs::yield_ms)
+                            .await
+                            .map_err(js_error)?
                     };
                     self.session
                         .runtime
@@ -432,7 +440,10 @@ impl RetromCmvsEngine {
     pub async fn prepare_screenshot(&mut self) -> Result<bool, JsValue> {
         if let Some(gpu) = &self.backend.gpu {
             if let Some(frame) = gpu.frame.as_ref() {
-                let image = frame.read_async().await.map_err(js_error)?;
+                let image = frame
+                    .read_async_with_yield(fs::yield_ms)
+                    .await
+                    .map_err(js_error)?;
                 self.screenshot_buf = Some(image);
                 return Ok(true);
             }

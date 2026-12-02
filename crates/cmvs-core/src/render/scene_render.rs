@@ -1510,9 +1510,19 @@ fn append_modal<'a>(commands: &mut Vec<Layer<'a>>, scene: &'a SceneHost, width: 
     }
 }
 
+#[inline(always)]
+fn div255(n: u32) -> u32 {
+    let t = n + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// One target pixel under the device blend state, with straight 8-bit source values.
+#[inline(always)]
 fn put(target: &mut [u8], source: [u8; 3], alpha: u32, blend: Blend) {
     let alpha = alpha.min(255);
+    if alpha == 0 && !matches!(blend, Blend::Replace | Blend::BlackReplace) {
+        return;
+    }
     let source = if matches!(
         blend,
         Blend::BlackReplace | Blend::BlackAlpha | Blend::BlackAdditive
@@ -1521,13 +1531,29 @@ fn put(target: &mut [u8], source: [u8; 3], alpha: u32, blend: Blend) {
     } else {
         source
     };
-    for c in 0..3 {
-        let (s, t) = (u32::from(source[c]), u32::from(target[c]));
-        target[c] = match blend {
-            Blend::Replace | Blend::BlackReplace => source[c],
-            Blend::Alpha | Blend::BlackAlpha => ((s * alpha + t * (255 - alpha) + 127) / 255) as u8,
-            Blend::Additive | Blend::BlackAdditive => (t + (s * alpha + 127) / 255).min(255) as u8,
-        };
+    match blend {
+        Blend::Replace | Blend::BlackReplace => {
+            target[0] = source[0];
+            target[1] = source[1];
+            target[2] = source[2];
+        }
+        Blend::Alpha | Blend::BlackAlpha => {
+            if alpha == 255 {
+                target[0] = source[0];
+                target[1] = source[1];
+                target[2] = source[2];
+            } else {
+                let inv = 255 - alpha;
+                target[0] = div255(u32::from(source[0]) * alpha + u32::from(target[0]) * inv) as u8;
+                target[1] = div255(u32::from(source[1]) * alpha + u32::from(target[1]) * inv) as u8;
+                target[2] = div255(u32::from(source[2]) * alpha + u32::from(target[2]) * inv) as u8;
+            }
+        }
+        Blend::Additive | Blend::BlackAdditive => {
+            target[0] = (u32::from(target[0]) + div255(u32::from(source[0]) * alpha)).min(255) as u8;
+            target[1] = (u32::from(target[1]) + div255(u32::from(source[1]) * alpha)).min(255) as u8;
+            target[2] = (u32::from(target[2]) + div255(u32::from(source[2]) * alpha)).min(255) as u8;
+        }
     }
 }
 
@@ -1578,6 +1604,10 @@ fn draw_projected<const WRAP: bool>(
     shading: (Blend, Option<&MaskTransition>),
 ) {
     let (blend, mask) = shading;
+    let skip_zero_alpha = !matches!(blend, Blend::Replace | Blend::BlackReplace);
+    if opacity == 0 && skip_zero_alpha {
+        return;
+    }
     let mask = mask.map(|m| TransitionSampler::new(image, m));
     let step = [w as f32 / (right - left), h as f32 / (bottom - top)];
     let span = |from: f32, to: f32, limit: u32| {
@@ -1589,50 +1619,122 @@ fn draw_projected<const WRAP: bool>(
     };
     let (x0, x1) = span(left, right, width);
     let (y0, y1) = span(top, bottom, height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sw = i64::from(image.pixels.width());
+    let sh = i64::from(image.pixels.height());
+    let sw4 = (sw as usize) * 4;
+    let texels = image.pixels.pixels();
+    let dst_stride = (width as usize) * 4;
+    let addr = |index: i64, size: i64| -> usize {
+        if WRAP {
+            index.rem_euclid(size) as usize
+        } else {
+            index.clamp(0, size - 1) as usize
+        }
+    };
     for y in y0..y1 {
         let ty = sy as f32 + (y as f32 - top) * step[1] - 0.5;
+        let fy = ty.floor();
+        let wy = ty - fy;
+        let inv_wy = 1.0 - wy;
+        let iy = fy as i64;
+        let r0 = addr(iy, sh) * sw4;
+        let r1 = addr(iy + 1, sh) * sw4;
+        let row0 = &texels[r0..r0 + sw4];
+        let row1 = &texels[r1..r1 + sw4];
+        let dst_row = &mut pixels[(y as usize) * dst_stride..(y as usize + 1) * dst_stride];
         for x in x0..x1 {
             let tx = sx as f32 + (x as f32 - left) * step[0] - 0.5;
-            let texel = bilinear_address::<WRAP>(image, tx, ty);
-            let alpha = (u32::from(texel[3]) * opacity + 127) / 255;
+            let fx = tx.floor();
+            let wx = tx - fx;
+            let inv_wx = 1.0 - wx;
+            let ix = fx as i64;
+            let c0 = addr(ix, sw) * 4;
+            let c1 = addr(ix + 1, sw) * 4;
+            let a00 = row0[c0 + 3];
+            let a01 = row0[c1 + 3];
+            let a10 = row1[c0 + 3];
+            let a11 = row1[c1 + 3];
+            if skip_zero_alpha && (a00 | a01 | a10 | a11) == 0 {
+                continue;
+            }
+            let alpha_raw = if a00 == a01 && a00 == a10 && a00 == a11 {
+                u32::from(a00)
+            } else {
+                let u = f32::from(a00) * inv_wx + f32::from(a01) * wx;
+                let l = f32::from(a10) * inv_wx + f32::from(a11) * wx;
+                u32::from((u * inv_wy + l * wy + 0.5).min(255.0) as u8)
+            };
+            let alpha = if opacity == 255 {
+                alpha_raw
+            } else {
+                div255(alpha_raw * opacity)
+            };
             let alpha = mask
                 .as_ref()
                 .map_or(alpha, |mask| mask.alpha([tx + 0.5, ty + 0.5], alpha));
-            let dst = ((y * i64::from(width) + x) * 4) as usize;
-            put(
-                &mut pixels[dst..dst + 3],
-                [texel[0], texel[1], texel[2]],
-                alpha,
-                blend,
-            );
+            if skip_zero_alpha && alpha == 0 {
+                continue;
+            }
+            let r = (((f32::from(row0[c0]) * inv_wx + f32::from(row0[c1]) * wx) * inv_wy
+                + (f32::from(row1[c0]) * inv_wx + f32::from(row1[c1]) * wx) * wy)
+                + 0.5)
+                .min(255.0) as u8;
+            let g = (((f32::from(row0[c0 + 1]) * inv_wx + f32::from(row0[c1 + 1]) * wx) * inv_wy
+                + (f32::from(row1[c0 + 1]) * inv_wx + f32::from(row1[c1 + 1]) * wx) * wy)
+                + 0.5)
+                .min(255.0) as u8;
+            let b = (((f32::from(row0[c0 + 2]) * inv_wx + f32::from(row0[c1 + 2]) * wx) * inv_wy
+                + (f32::from(row1[c0 + 2]) * inv_wx + f32::from(row1[c1 + 2]) * wx) * wy)
+                + 0.5)
+                .min(255.0) as u8;
+            let dst = (x as usize) * 4;
+            put(&mut dst_row[dst..dst + 3], [r, g, b], alpha, blend);
         }
     }
 }
 
 /// Clamped bilinear sample at texel-space coordinates whose texel centers are integers.
+#[inline]
 fn bilinear(image: &ObjectImage, tx: f32, ty: f32) -> [u8; 4] {
     bilinear_address::<false>(image, tx, ty)
 }
 
+#[inline]
 fn bilinear_address<const WRAP: bool>(image: &ObjectImage, tx: f32, ty: f32) -> [u8; 4] {
-    let size = [image.pixels.width(), image.pixels.height()].map(i64::from);
+    let sw = i64::from(image.pixels.width());
+    let sh = i64::from(image.pixels.height());
     let texels = image.pixels.pixels();
-    let [wx, wy] = [tx - tx.floor(), ty - ty.floor()];
-    let address = |index: i64, size: i64| {
+    let fx = tx.floor();
+    let fy = ty.floor();
+    let wx = tx - fx;
+    let wy = ty - fy;
+    let inv_wx = 1.0 - wx;
+    let inv_wy = 1.0 - wy;
+    let address = |index: i64, size: i64| -> usize {
         if WRAP {
-            index.rem_euclid(size)
+            index.rem_euclid(size) as usize
         } else {
-            index.clamp(0, size - 1)
+            index.clamp(0, size - 1) as usize
         }
     };
-    let rows = [ty.floor() as i64, ty.floor() as i64 + 1].map(|r| address(r, size[1]));
-    let cols = [tx.floor() as i64, tx.floor() as i64 + 1].map(|c| address(c, size[0]));
-    let texel =
-        |row: i64, col: i64, c: usize| f32::from(texels[((row * size[0] + col) * 4) as usize + c]);
+    let ix = fx as i64;
+    let iy = fy as i64;
+    let sw4 = (sw as usize) * 4;
+    let r0 = address(iy, sh) * sw4;
+    let r1 = address(iy + 1, sh) * sw4;
+    let c0 = address(ix, sw) * 4;
+    let c1 = address(ix + 1, sw) * 4;
+    let p00 = &texels[r0 + c0..r0 + c0 + 4];
+    let p01 = &texels[r0 + c1..r0 + c1 + 4];
+    let p10 = &texels[r1 + c0..r1 + c0 + 4];
+    let p11 = &texels[r1 + c1..r1 + c1 + 4];
     std::array::from_fn(|c| {
-        let upper = texel(rows[0], cols[0], c) * (1.0 - wx) + texel(rows[0], cols[1], c) * wx;
-        let lower = texel(rows[1], cols[0], c) * (1.0 - wx) + texel(rows[1], cols[1], c) * wx;
-        (upper * (1.0 - wy) + lower * wy).round().clamp(0.0, 255.0) as u8
+        let upper = f32::from(p00[c]) * inv_wx + f32::from(p01[c]) * wx;
+        let lower = f32::from(p10[c]) * inv_wx + f32::from(p11[c]) * wx;
+        (upper * inv_wy + lower * wy).round().clamp(0.0, 255.0) as u8
     })
 }
 
@@ -1649,7 +1751,16 @@ fn draw_rotated(
     opacity: u32,
     (blend, mask): (Blend, Option<&MaskTransition>),
 ) {
+    let skip_zero_alpha = !matches!(blend, Blend::Replace | Blend::BlackReplace);
+    if opacity == 0 && skip_zero_alpha {
+        return;
+    }
     let mask = mask.map(|m| TransitionSampler::new(image, m));
+    let sw = i64::from(image.pixels.width());
+    let sh = i64::from(image.pixels.height());
+    let sw4 = (sw as usize) * 4;
+    let texels = image.pixels.pixels();
+    let dst_stride = (width as usize) * 4;
     let [u0, v0, u1, v1] = [sx, sy, sx + w, sy + h].map(f64::from);
     let texture = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
     let point = corners.map(|[x, y]| [f64::from(x), f64::from(y)]);
@@ -1668,9 +1779,16 @@ fn draw_rotated(
             t.swap(1, 2);
             area = -area;
         }
+        let inv_area = 1.0 / area;
         // With y down and a positive area, top edges point right and left edges point up.
         let top_left = |a: [f64; 2], b: [f64; 2]| b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]);
         let edges = [(1, 2), (2, 0), (0, 1)];
+        let tl = edges.map(|(a, b)| top_left(p[a], p[b]));
+        // edge(a, b, [x, y]) = (b.x - a.x)*(y - a.y) - (b.y - a.y)*(x - a.x)
+        // Step in +x is -(b.y - a.y).
+        let de_dx = edges.map(|(a, b)| -(p[b][1] - p[a][1]));
+        let du_dx = (de_dx[0] * t[0][0] + de_dx[1] * t[1][0] + de_dx[2] * t[2][0]) * inv_area;
+        let dv_dx = (de_dx[0] * t[0][1] + de_dx[1] * t[1][1] + de_dx[2] * t[2][1]) * inv_area;
         let bound = |axis: usize, limit: u32| {
             let values = p.map(|v| v[axis]);
             let low = values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1682,34 +1800,126 @@ fn draw_rotated(
         };
         let (x0, x1) = bound(0, width);
         let (y0, y1) = bound(1, height);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
         for y in y0..y1 {
-            for x in x0..x1 {
-                let q = [x as f64, y as f64];
-                let weights = edges.map(|(a, b)| edge(p[a], p[b], q));
-                let inside = edges
-                    .iter()
-                    .zip(weights)
-                    .all(|(&(a, b), e)| e > 0.0 || (e == 0.0 && top_left(p[a], p[b])));
-                if !inside {
-                    continue;
+            let yf = y as f64;
+            // Analytically clip [x0, x1) to the triangle's active scanline interval using
+            // the 3 linear edge inequalities (with 1px safety margin, then exact top-left test).
+            let mut span_lo = x0;
+            let mut span_hi = x1;
+            let mut empty = false;
+            for (i, &(a, b)) in edges.iter().enumerate() {
+                let w_at_x0 = edge(p[a], p[b], [x0 as f64, yf]);
+                let step_x = de_dx[i];
+                if step_x == 0.0 {
+                    if !(w_at_x0 > 0.0 || (w_at_x0 == 0.0 && tl[i])) {
+                        empty = true;
+                        break;
+                    }
+                } else if step_x > 0.0 {
+                    // w_at_x0 + dx * step_x >= 0  =>  dx >= -w_at_x0 / step_x
+                    let min_x = x0 + (-w_at_x0 / step_x).floor() as i64;
+                    if min_x > span_lo {
+                        span_lo = min_x;
+                    }
+                } else {
+                    // step_x < 0 => dx <= -w_at_x0 / step_x
+                    let max_x = x0 + (-w_at_x0 / step_x).ceil() as i64 + 1;
+                    if max_x < span_hi {
+                        span_hi = max_x;
+                    }
                 }
-                // weights[i] is opposite vertex i.
-                let [tx, ty] = [0, 1].map(|axis| {
-                    let sum: f64 = (0..3).map(|i| weights[i] * t[i][axis]).sum();
-                    (sum / area) as f32 - 0.5
-                });
-                let texel = bilinear(image, tx, ty);
-                let alpha = (u32::from(texel[3]) * opacity + 127) / 255;
-                let alpha = mask
-                    .as_ref()
-                    .map_or(alpha, |mask| mask.alpha([tx + 0.5, ty + 0.5], alpha));
-                let dst = ((y * i64::from(width) + x) * 4) as usize;
-                put(
-                    &mut pixels[dst..dst + 3],
-                    [texel[0], texel[1], texel[2]],
-                    alpha,
-                    blend,
-                );
+            }
+            if empty || span_lo >= span_hi {
+                continue;
+            }
+            // Trim convex triangle scanline endpoints once so the inner loop needs zero
+            // per-pixel edge tests or f64 edge updates.
+            let inside_at = |x: i64| -> bool {
+                let q = [x as f64, yf];
+                let e0 = edge(p[1], p[2], q);
+                let e1 = edge(p[2], p[0], q);
+                let e2 = edge(p[0], p[1], q);
+                (e0 > 0.0 || (e0 == 0.0 && tl[0]))
+                    && (e1 > 0.0 || (e1 == 0.0 && tl[1]))
+                    && (e2 > 0.0 || (e2 == 0.0 && tl[2]))
+            };
+            while span_lo < span_hi && !inside_at(span_lo) {
+                span_lo += 1;
+            }
+            while span_hi > span_lo && !inside_at(span_hi - 1) {
+                span_hi -= 1;
+            }
+            if span_lo >= span_hi {
+                continue;
+            }
+            let q0 = [span_lo as f64, yf];
+            let w0 = edge(p[1], p[2], q0);
+            let w1 = edge(p[2], p[0], q0);
+            let w2 = edge(p[0], p[1], q0);
+            let mut u = (w0 * t[0][0] + w1 * t[1][0] + w2 * t[2][0]) * inv_area;
+            let mut v = (w0 * t[0][1] + w1 * t[1][1] + w2 * t[2][1]) * inv_area;
+            let dst_row = &mut pixels[(y as usize) * dst_stride..(y as usize + 1) * dst_stride];
+            for x in span_lo..span_hi {
+                let tx = u as f32 - 0.5;
+                let ty = v as f32 - 0.5;
+                let fx = tx.floor();
+                let fy = ty.floor();
+                let wx = tx - fx;
+                let wy = ty - fy;
+                let inv_wx = 1.0 - wx;
+                let inv_wy = 1.0 - wy;
+                let ix = fx as i64;
+                let iy = fy as i64;
+                let r0 = (iy.clamp(0, sh - 1) as usize) * sw4;
+                let r1 = ((iy + 1).clamp(0, sh - 1) as usize) * sw4;
+                let c0 = (ix.clamp(0, sw - 1) as usize) * 4;
+                let c1 = ((ix + 1).clamp(0, sw - 1) as usize) * 4;
+                let p00 = &texels[r0 + c0..r0 + c0 + 4];
+                let p01 = &texels[r0 + c1..r0 + c1 + 4];
+                let p10 = &texels[r1 + c0..r1 + c0 + 4];
+                let p11 = &texels[r1 + c1..r1 + c1 + 4];
+                let a00 = p00[3];
+                let a01 = p01[3];
+                let a10 = p10[3];
+                let a11 = p11[3];
+                if !skip_zero_alpha || (a00 | a01 | a10 | a11) != 0 {
+                    let alpha_raw = if a00 == a01 && a00 == a10 && a00 == a11 {
+                        u32::from(a00)
+                    } else {
+                        let au = f32::from(a00) * inv_wx + f32::from(a01) * wx;
+                        let al = f32::from(a10) * inv_wx + f32::from(a11) * wx;
+                        u32::from((au * inv_wy + al * wy + 0.5).min(255.0) as u8)
+                    };
+                    let alpha = if opacity == 255 {
+                        alpha_raw
+                    } else {
+                        div255(alpha_raw * opacity)
+                    };
+                    let alpha = mask
+                        .as_ref()
+                        .map_or(alpha, |mask| mask.alpha([tx + 0.5, ty + 0.5], alpha));
+                    if !skip_zero_alpha || alpha != 0 {
+                        let r = (((f32::from(p00[0]) * inv_wx + f32::from(p01[0]) * wx) * inv_wy
+                            + (f32::from(p10[0]) * inv_wx + f32::from(p11[0]) * wx) * wy)
+                            + 0.5)
+                            .min(255.0) as u8;
+                        let g = (((f32::from(p00[1]) * inv_wx + f32::from(p01[1]) * wx) * inv_wy
+                            + (f32::from(p10[1]) * inv_wx + f32::from(p11[1]) * wx) * wy)
+                            + 0.5)
+                            .min(255.0) as u8;
+                        let b = (((f32::from(p00[2]) * inv_wx + f32::from(p01[2]) * wx) * inv_wy
+                            + (f32::from(p10[2]) * inv_wx + f32::from(p11[2]) * wx) * wy)
+                            + 0.5)
+                            .min(255.0) as u8;
+                        let dst = (x as usize) * 4;
+                        put(&mut dst_row[dst..dst + 3], [r, g, b], alpha, blend);
+                    }
+                }
+                u += du_dx;
+                v += dv_dx;
             }
         }
     }
@@ -1970,11 +2180,25 @@ fn draw(pixels: &mut [u8], width: u32, height: u32, layer: Layer<'_>) {
         Layer::Fade(fade) => {
             let [b, g, r, _] = fade.color.to_le_bytes();
             let alpha = fade.opacity.clamp(0, 255) as u32;
-            for p in pixels.as_chunks_mut::<4>().0 {
-                for (c, source) in [r, g, b].iter().enumerate() {
-                    p[c] = ((u32::from(*source) * alpha + u32::from(p[c]) * (255 - alpha) + 127)
-                        / 255) as u8;
+            if alpha == 0 {
+                return;
+            }
+            if alpha == 255 {
+                for p in pixels.as_chunks_mut::<4>().0 {
+                    p[0] = r;
+                    p[1] = g;
+                    p[2] = b;
                 }
+                return;
+            }
+            let inv = 255 - alpha;
+            let sr = u32::from(r) * alpha;
+            let sg = u32::from(g) * alpha;
+            let sb = u32::from(b) * alpha;
+            for p in pixels.as_chunks_mut::<4>().0 {
+                p[0] = div255(sr + u32::from(p[0]) * inv) as u8;
+                p[1] = div255(sg + u32::from(p[1]) * inv) as u8;
+                p[2] = div255(sb + u32::from(p[2]) * inv) as u8;
             }
             return;
         }
@@ -2012,9 +2236,30 @@ fn draw(pixels: &mut [u8], width: u32, height: u32, layer: Layer<'_>) {
                     for (target, source) in pairs {
                         target[..3].copy_from_slice(&source[..3]);
                     }
+                } else if opacity == 255 {
+                    for (target, source) in pairs {
+                        let a = source[3];
+                        if a == 0 {
+                            continue;
+                        }
+                        if a == 255 {
+                            target[..3].copy_from_slice(&source[..3]);
+                        } else {
+                            put(
+                                &mut target[..3],
+                                [source[0], source[1], source[2]],
+                                u32::from(a),
+                                Blend::Alpha,
+                            );
+                        }
+                    }
                 } else {
                     for (target, source) in pairs {
-                        let alpha = (u32::from(source[3]) * opacity + 127) / 255;
+                        let a = source[3];
+                        if a == 0 {
+                            continue;
+                        }
+                        let alpha = (u32::from(a) * opacity + 127) / 255;
                         put(
                             &mut target[..3],
                             [source[0], source[1], source[2]],

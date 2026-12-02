@@ -61,6 +61,7 @@ let focused = true;
 
 const post = (value, transfer = []) => globalThis.postMessage(value, transfer);
 globalThis.cmvsNowMs = () => performance.now();
+globalThis.cmvsYieldMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function readFromHost(fileId, offset, length) {
   const out = new Uint8Array(length);
@@ -249,19 +250,25 @@ async function stepLoop() {
 
 async function captureScreenshot() {
   if (!engine) return null;
-  const ready = await engine.prepare_screenshot();
-  if (ready) {
-    const width = engine.screenshot_width();
-    const height = engine.screenshot_height();
-    const ptr = engine.screenshot_ptr();
-    const len = engine.screenshot_len();
-    if (ptr && len && width && height) {
-      const pixels = new Uint8ClampedArray(wasm.memory.buffer, ptr, len).slice();
-      return {kind: "rgba", width, height, buffer: pixels.buffer};
+  try {
+    const ready = await engine.prepare_screenshot();
+    if (ready) {
+      const width = engine.screenshot_width();
+      const height = engine.screenshot_height();
+      const ptr = engine.screenshot_ptr();
+      const len = engine.screenshot_len();
+      if (ptr && len && width && height) {
+        const pixels = new Uint8ClampedArray(wasm.memory.buffer, ptr, len).slice();
+        return {kind: "rgba", width, height, buffer: pixels.buffer};
+      }
     }
+  } catch (error) {
+    console.warn("[cmvs] GPU screenshot readback failed, falling back:", String(error));
   }
   if (canvas && typeof canvas.convertToBlob === "function") {
-    return await canvas.convertToBlob({type: "image/png"});
+    try {
+      return await canvas.convertToBlob({type: "image/png"});
+    } catch {}
   }
   return null;
 }
@@ -272,34 +279,55 @@ function fail(error) {
   post({type: "failure", error: String(error?.stack || error)});
 }
 
+const SOFTWARE_GL_RE = /swiftshader|llvmpipe|softpipe|subzero|software|basic render driver/i;
+
 async function detectPreferredGpuBackend() {
-  // Probe WebGPU adapter availability BEFORE touching the canvas context,
-  // because acquiring a failed context on an OffscreenCanvas prevents trying WebGL2.
+  // Probe hardware GPU availability on a throwaway context BEFORE touching the target
+  // OffscreenCanvas, because acquiring a failed WebGL/WebGPU context locks the canvas
+  // against 2D fallback, and software-emulated WebGL (SwiftShader/llvmpipe) is far slower
+  // for multi-layer bicubic shaders than the SIMD128 WASM CPU compositor.
   if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
     try {
       const adapter = await navigator.gpu.requestAdapter();
-      if (adapter) return "webgpu";
+      if (adapter && !adapter.isFallbackAdapter) return "webgpu";
     } catch {}
   }
-  return "webgl2";
+  if (typeof OffscreenCanvas === "function") {
+    try {
+      const probe = new OffscreenCanvas(1, 1);
+      const gl = probe.getContext("webgl2", {failIfMajorPerformanceCaveat: true});
+      if (gl) {
+        const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+        const renderer = dbg
+          ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "")
+          : String(gl.getParameter(gl.RENDERER) || "");
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        if (!SOFTWARE_GL_RE.test(renderer)) {
+          return "webgl2";
+        }
+      }
+    } catch {}
+  }
+  return "cpu";
 }
 
 async function initializeRendering(targetCanvas) {
   const preferred = await detectPreferredGpuBackend();
   let gpuError = null;
-  // Probe GPU pipeline creation on a throwaway OffscreenCanvas first if WebGL2/WebGPU might fail,
-  // or attempt directly and log exact error so CPU fallback is never blocked on a locked canvas.
-  try {
-    await engine.enable_gpu(targetCanvas, preferred);
-    usesGpu = true;
-    gpuBackend = engine.gpu_backend();
-    return;
-  } catch (error) {
-    gpuError = String(error?.stack || error);
-    console.warn(`[cmvs] GPU backend '${preferred}' init failed:`, gpuError);
+  if (preferred !== "cpu") {
+    try {
+      await engine.enable_gpu(targetCanvas, preferred);
+      usesGpu = true;
+      gpuBackend = engine.gpu_backend();
+      return;
+    } catch (error) {
+      gpuError = String(error?.stack || error);
+      console.warn(`[cmvs] GPU backend '${preferred}' init failed:`, gpuError);
+    }
   }
 
-  // CPU fallback directly on the transferred OffscreenCanvas (zero main-thread pixel copies).
+  // Fast SIMD128 WASM CPU compositor directly onto the transferred OffscreenCanvas
+  // (zero main-thread pixel copies, instant screenshots, zero WebGL warnings).
   usesGpu = false;
   gpuBackend = "cpu";
   targetCanvas.width = lastWidth;
