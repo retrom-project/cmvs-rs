@@ -39,6 +39,9 @@ const FLAG_OPAQUE_FILTER: u32 = 128;
 /// Internal wgpu-only shader flag: source texture is known fully opaque (`alpha == 255`),
 /// allowing translucent AA/bicubic pipelines to skip transparent-margin early-out probes.
 const FLAG_SOURCE_OPAQUE: u32 = 256;
+/// Internal wgpu-only shader flag: bound source texture has a mipmap chain (`mip_level_count > 1`),
+/// avoiding `textureNumLevels()` which is unavailable in WebGL2 / GLSL ES 3.00.
+const FLAG_HAS_MIPMAPS: u32 = 512;
 
 /// An immutable submitted frame. Readback is performed only on demand and always
 /// returns the logical canvas dimensions (downsampling high-resolution renders).
@@ -1789,13 +1792,17 @@ impl Renderer {
             | shader_flags::WRAP
             | shader_flags::CVNS;
         let mut next_cvns_slot = 1usize;
-        for (index, draw) in prepared.iter().enumerate() {
+        for (index, draw) in prepared.iter_mut().enumerate() {
             let blend_idx = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
             };
-            let flags = draw.flags();
+            let mut flags = draw.flags();
+            if pinned[draw.tex_slots[0]].texture.mip_level_count() > 1 {
+                flags |= FLAG_HAS_MIPMAPS;
+                draw.params[19] = flags as f32;
+            }
             let mode = if flags & SPECIAL_FLAGS == 0 {
                 if draw.params[3] > 2.5 {
                     3 + blend_idx

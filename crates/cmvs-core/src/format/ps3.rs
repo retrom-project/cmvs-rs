@@ -282,7 +282,7 @@ impl Script {
     /// Returns an error for malformed, truncated, or oversized data. Instruction
     /// decoding is a separate step performed by [`crate::vm::bytecode`].
     pub fn decode(raw: &[u8]) -> Result<Self, FormatError> {
-        let header = Header::parse(raw)?;
+        let mut header = Header::parse(raw)?;
         let total = header.segment_size();
         if total > MAX_PAYLOAD as u64 || u64::from(header.decoded_size) > MAX_PAYLOAD as u64 {
             return Err(FormatError("script exceeds research allocation limit"));
@@ -290,9 +290,19 @@ impl Script {
         if header.code_size < 2 || header.entry_pc >= header.code_size {
             return Err(FormatError("script entry outside code segment"));
         }
+        let available = raw.len() - HEADER_SIZE;
         let packed = header.compressed_size as usize;
-        let length = if packed == 0 {
-            raw.len() - HEADER_SIZE
+        if packed > MAX_PAYLOAD {
+            return Err(FormatError(
+                "encoded payload exceeds research allocation limit",
+            ));
+        }
+        // Original CMVS reads up to the declared compressed length clamped by file EOF.
+        // Some third-party translation repackers leave stale `compressed_size`, `decoded_size`,
+        // or `text_size` values in PS2A headers while storing a complete LZSS stream up to EOF.
+        let clamped_ps2a = header.container == Container::Ps2a && packed > available && available > 0;
+        let length = if packed == 0 || clamped_ps2a {
+            available
         } else {
             packed
         };
@@ -313,13 +323,35 @@ impl Script {
                 .collect(),
             Container::Pss0 => input.to_vec(),
         };
+        let repacked_ps2a = header.container == Container::Ps2a
+            && packed > 0
+            && (clamped_ps2a || u64::from(header.decoded_size) > total);
         let payload = if packed == 0 {
             transformed
+        } else if repacked_ps2a {
+            let limit = (header.decoded_size as usize)
+                .max(total as usize)
+                .min(MAX_PAYLOAD);
+            lzss::decode_bounded(&transformed, limit)?
         } else {
             lzss::decode(&transformed, header.decoded_size as usize)?
         };
+        let fixed_segments = u64::from(header.label_count) * 4
+            + u64::from(header.code_size)
+            + u64::from(header.unknown_size);
         if payload.len() as u64 != total {
-            return Err(FormatError("script segment lengths disagree"));
+            let valid_repacked_text = payload.len() as u64 == fixed_segments
+                || payload.last() == Some(&0);
+            if repacked_ps2a
+                && (payload.len() as u64) >= total
+                && payload.len() <= MAX_PAYLOAD
+                && valid_repacked_text
+            {
+                header.text_size = (payload.len() as u64 - fixed_segments) as u32;
+                header.decoded_size = payload.len() as u32;
+            } else {
+                return Err(FormatError("script segment lengths disagree"));
+            }
         }
         let script = Self {
             header,
@@ -605,6 +637,44 @@ mod tests {
         assert_eq!(roundtripped.code(), &[0x30, 0x04]);
         assert_eq!(roundtripped.text(), b"\0translated\0");
         assert!(after.with_segments(&[0x30], b"\0").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repacked_ps2a_with_stale_header_sizes_decodes_cleanly() -> Result<(), FormatError> {
+        let key: u32 = 0x5d3f_3020;
+        let payload = [0, 0, 0, 0, 0x30, 0x04, b'h', b'i', 0];
+        let mut packed = vec![0xff, 0, 0, 0, 0, 0x30, 0x04, b'h', b'i', 0x01, 0];
+        let xor = ((key >> 3).wrapping_add(key >> 24)) as u8;
+        let shift = (key >> 20) % 5 + 1;
+        let mut raw = b"PS2A".to_vec();
+        for word in [
+            48u32,
+            1,
+            key,
+            1,
+            2,
+            0,
+            // Stale smaller text_size with larger upper-bound compressed_size / decoded_size,
+            // matching third-party translation repackers that expand the string table.
+            1,
+            0,
+            (packed.len() + 128) as u32,
+            (payload.len() + 64) as u32,
+            0,
+        ] {
+            raw.extend(word.to_le_bytes());
+        }
+        raw.extend(
+            packed
+                .drain(..)
+                .map(|b| (b.rotate_left(shift) ^ xor).wrapping_add(124)),
+        );
+        let decoded = Script::decode(&raw)?;
+        assert_eq!(decoded.payload(), &payload);
+        assert_eq!(decoded.text(), b"hi\0");
+        assert_eq!(decoded.header().decoded_size as usize, payload.len());
+        assert_eq!(decoded.header().text_size as usize, 3);
         Ok(())
     }
 }

@@ -131,12 +131,12 @@ fn sample_aa_fast(
     hi_uv: vec2<f32>,
     inv_dim: vec2<f32>,
     probe_alpha: bool,
+    has_mipmaps: bool,
 ) -> vec4<F> {
     let step = max(length(du), length(dv));
     if (step < 0.95) {
         if (probe_alpha) {
-            let a = textureGather(3u, image, linear_sampler, clamp(uv, lo_uv, hi_uv) * inv_dim);
-            if (all(a == vec4<f32>(0.0))) {
+            if (textureSampleLevel(image, linear_sampler, clamp(uv, lo_uv, hi_uv) * inv_dim, 0.0).a == 0.0) {
                 discard;
             }
         }
@@ -153,7 +153,7 @@ fn sample_aa_fast(
         return (s0 + s1 + s2 + s3) * F(0.25);
     }
     let area = abs(du.x * dv.y - du.y * dv.x);
-    if (textureNumLevels(image) > 1u && area >= 0.5 * step * step) {
+    if (has_mipmaps && area >= 0.5 * step * step) {
         return vec4<F>(textureSampleGrad(image, linear_sampler, uv * inv_dim, du * inv_dim, dv * inv_dim));
     }
     var sum = vec4<F>(F(0.0));
@@ -197,8 +197,7 @@ fn sample_aa_fast(
     let inv_dim = 1.0 / vec2<f32>(size);
     let flags = u32(in.color_flags.w);
     if ((flags & 256u) == 0u) {
-        let a = textureGather(3u, image, linear_sampler, clamp(in.uv, lo_uv, hi_uv) * inv_dim);
-        if (all(a == vec4<f32>(0.0))) {
+        if (textureSampleLevel(image, linear_sampler, clamp(in.uv, lo_uv, hi_uv) * inv_dim, 0.0).a == 0.0) {
             discard;
         }
     }
@@ -226,8 +225,9 @@ fn sample_aa_fast(
     let lo_uv = vec2<f32>(lo) + 0.5;
     let hi_uv = vec2<f32>(hi) + 0.5;
     let inv_dim = 1.0 / vec2<f32>(size);
-    let pm = sample_aa_fast(in.uv, du, dv, lo, hi, lo_uv, hi_uv, inv_dim, false);
-    let black = (u32(in.color_flags.w) & 2u) != 0u;
+    let flags = u32(in.color_flags.w);
+    let pm = sample_aa_fast(in.uv, du, dv, lo, hi, lo_uv, hi_uv, inv_dim, false, (flags & 512u) != 0u);
+    let black = (flags & 2u) != 0u;
     let rgb = select(clamp(pm.rgb, vec3<F>(F(0.0)), vec3<F>(F(1.0))), vec3<F>(F(0.0)), black);
     return vec4<f32>(vec3<f32>(rgb), 1.0);
 }
@@ -249,7 +249,7 @@ fn sample_aa_fast(
     let hi_uv = vec2<f32>(hi) + 0.5;
     let inv_dim = 1.0 / vec2<f32>(size);
     let flags = u32(in.color_flags.w);
-    let pm = sample_aa_fast(in.uv, du, dv, lo, hi, lo_uv, hi_uv, inv_dim, (flags & 256u) == 0u);
+    let pm = sample_aa_fast(in.uv, du, dv, lo, hi, lo_uv, hi_uv, inv_dim, (flags & 256u) == 0u, (flags & 512u) != 0u);
     if (pm.a <= F(0.0005)) {
         discard;
     }

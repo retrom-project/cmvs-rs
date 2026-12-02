@@ -9,13 +9,49 @@ const FRAME_INTERVAL_MS = 1000 / 60;
 const MAX_SLICES_PER_TICK = 16;
 const MAX_MS_PER_TICK = 10;
 
-let wasm, engine, canvas, ctx2d, store, vfs, state, data;
+let wasm, engine, canvas, ctx2d, store, vfs, state, data, audioPort;
 let usesGpu = false, gpuBackend = "cpu", gpuContextLost = false;
 let lastWidth = 0, lastHeight = 0, lastPresentedSeq = -1;
 let stopped = false, paused = false, frames = 0, timer = 0;
 let lastFrameMs = 0, lastClockSec = -1, nextFrameDeadline = 0;
 let activeCommentId = null;
 let ticking = false;
+
+// Single FIFO lock preventing wasm-bindgen `&mut self` aliasing across async engine calls
+// (step_gpu / prepare_screenshot / enable_gpu), lifecycle commands, and AudioWorklet pulls.
+let engineQueue = Promise.resolve();
+let engineBorrowDepth = 0;
+const pendingAudio = [];
+const MAX_PENDING_AUDIO = 8;
+
+function drainPendingAudio() {
+  if (engineBorrowDepth > 0 || stopped || !engine || !audioPort) return;
+  while (pendingAudio.length > 0 && !stopped && engine && engineBorrowDepth === 0) {
+    const sampleFrames = pendingAudio.shift();
+    try {
+      const chunk = new Float32Array(sampleFrames * 2);
+      engine.render_audio(chunk);
+      audioPort.postMessage(chunk, [chunk.buffer]);
+    } catch (error) {
+      fail(error);
+      return;
+    }
+  }
+}
+
+function withEngineLock(fn) {
+  const task = engineQueue.then(async () => {
+    engineBorrowDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      engineBorrowDepth -= 1;
+      drainPendingAudio();
+    }
+  });
+  engineQueue = task.catch(() => {});
+  return task;
+}
 
 const held = new Set();
 const pulses = new Set();
@@ -134,58 +170,63 @@ async function stepLoop() {
   ticking = true;
   let result = 3;
   try {
-    const now = performance.now();
-    const deltaMs = Math.max(0, Math.min(250, Math.round(now - lastFrameMs)));
-    updateSaveClockIfNeeded();
+    result = await withEngineLock(async () => {
+      if (stopped || paused || gpuContextLost || !engine) return 3;
+      const now = performance.now();
+      const deltaMs = Math.max(0, Math.min(250, Math.round(now - lastFrameMs)));
+      updateSaveClockIfNeeded();
 
-    const keys = new Uint8Array([...held, ...pulses]);
-    if (engine.needs_input()) {
-      for (const code of cancelled) engine.cancel_code(code);
-      cancelled.clear();
-      pulses.clear();
-    }
+      const keys = new Uint8Array([...held, ...pulses]);
+      if (engine.needs_input()) {
+        for (const code of cancelled) engine.cancel_code(code);
+        cancelled.clear();
+        pulses.clear();
+      }
 
-    result = usesGpu
-      ? await engine.step_gpu(
-        deltaMs,
-        keys,
-        pointer[0],
-        pointer[1],
-        focused,
-        MAX_SLICES_PER_TICK,
-        MAX_MS_PER_TICK,
-      )
-      : engine.step_cpu(
-        deltaMs,
-        keys,
-        pointer[0],
-        pointer[1],
-        focused,
-        MAX_SLICES_PER_TICK,
-        MAX_MS_PER_TICK,
-      );
+      const stepResult = usesGpu
+        ? await engine.step_gpu(
+          deltaMs,
+          keys,
+          pointer[0],
+          pointer[1],
+          focused,
+          MAX_SLICES_PER_TICK,
+          MAX_MS_PER_TICK,
+        )
+        : engine.step_cpu(
+          deltaMs,
+          keys,
+          pointer[0],
+          pointer[1],
+          focused,
+          MAX_SLICES_PER_TICK,
+          MAX_MS_PER_TICK,
+        );
 
-    if (stopped || !engine) return;
+      if (stopped || !engine) return 3;
 
-    if (result === 1) {
-      lastFrameMs = now;
-      presentCpuFrame();
-      frames += 1;
-      post({type: "status", ...store.status(Date.now(), false), frames});
-    }
-    pollCommentInput();
+      if (stepResult === 1) {
+        lastFrameMs = now;
+        presentCpuFrame();
+        frames += 1;
+        post({type: "status", ...store.status(Date.now(), false), frames});
+      }
+      pollCommentInput();
 
-    if (result === 2) {
-      try {
-        engine.save_preferences();
-      } catch {}
-      postSaveStatus(true);
-      stopped = true;
-      post({type: "exit"});
-      engine.free();
-      engine = null;
-      return;
-    }
+      if (stepResult === 2) {
+        try {
+          engine.save_preferences();
+        } catch {}
+        postSaveStatus(true);
+        stopped = true;
+        pendingAudio.length = 0;
+        post({type: "exit"});
+        engine.free();
+        engine = null;
+        return 2;
+      }
+      return stepResult;
+    });
   } catch (error) {
     fail(error);
     return;
@@ -245,15 +286,17 @@ async function detectPreferredGpuBackend() {
 
 async function initializeRendering(targetCanvas) {
   const preferred = await detectPreferredGpuBackend();
-  // Try preferred GPU backend (WebGPU if adapter exists, else WebGL2 via wgpu/webgl).
+  let gpuError = null;
+  // Probe GPU pipeline creation on a throwaway OffscreenCanvas first if WebGL2/WebGPU might fail,
+  // or attempt directly and log exact error so CPU fallback is never blocked on a locked canvas.
   try {
     await engine.enable_gpu(targetCanvas, preferred);
     usesGpu = true;
     gpuBackend = engine.gpu_backend();
     return;
-  } catch {
-    // If preferred was WebGPU and enable_gpu failed before binding WebGL2, canvas may be locked.
-    // If preferred was WebGL2, fall through cleanly to CPU 2D.
+  } catch (error) {
+    gpuError = String(error?.stack || error);
+    console.warn(`[cmvs] GPU backend '${preferred}' init failed:`, gpuError);
   }
 
   // CPU fallback directly on the transferred OffscreenCanvas (zero main-thread pixel copies).
@@ -263,7 +306,7 @@ async function initializeRendering(targetCanvas) {
   targetCanvas.height = lastHeight;
   ctx2d = targetCanvas.getContext("2d", {alpha: false});
   if (!ctx2d) {
-    throw new Error("CMVS_RENDER_CONTEXT_UNAVAILABLE");
+    throw new Error(`CMVS_RENDER_CONTEXT_UNAVAILABLE (${preferred}: ${gpuError})`);
   }
 }
 
@@ -304,7 +347,8 @@ async function start(message) {
     });
     canvas.addEventListener("webglcontextrestored", () => {
       if (stopped || !engine) return;
-      void (async () => {
+      void withEngineLock(async () => {
+        if (stopped || !engine) return;
         try {
           engine.disable_gpu();
           await engine.enable_gpu(canvas, "webgl2");
@@ -316,19 +360,26 @@ async function start(message) {
         } catch (error) {
           fail(error);
         }
-      })();
+      });
     });
   }
 
   post({type: "size", width: lastWidth, height: lastHeight});
 
   if (message.audioPort) {
-    message.audioPort.onmessage = event => {
+    audioPort = message.audioPort;
+    audioPort.onmessage = event => {
       if (stopped || !engine) return;
+      if (engineBorrowDepth > 0) {
+        if (pendingAudio.length < MAX_PENDING_AUDIO) {
+          pendingAudio.push(event.data);
+        }
+        return;
+      }
       try {
         const chunk = new Float32Array(event.data * 2);
         engine.render_audio(chunk);
-        message.audioPort.postMessage(chunk, [chunk.buffer]);
+        audioPort.postMessage(chunk, [chunk.buffer]);
       } catch (error) {
         fail(error);
       }
@@ -408,16 +459,15 @@ function applyInput(input) {
   }
 }
 
-// Input updates remain live without blocking on an async GPU frame; lifecycle commands serialize cleanly.
-let commandQueue = Promise.resolve();
-
+// Input updates remain live without blocking on an async GPU frame; lifecycle commands
+// serialize through the same engine lock as stepLoop to prevent wasm-bindgen aliasing.
 globalThis.onmessage = event => {
   const message = event.data;
   if (message.type === "input") {
     applyInput(message.input);
     return;
   }
-  commandQueue = commandQueue.then(async () => {
+  void withEngineLock(async () => {
     try {
       if (message.type === "start") {
         await start(message);
@@ -468,6 +518,7 @@ globalThis.onmessage = event => {
         case "close":
           stopped = true;
           clearTimeout(timer);
+          pendingAudio.length = 0;
           if (engine) {
             try {engine.save_preferences();} catch {}
             engine.release_all_inputs();

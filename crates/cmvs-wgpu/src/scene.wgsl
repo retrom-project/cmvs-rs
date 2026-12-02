@@ -123,6 +123,7 @@ fn sample_aa(
     hi: vec2<i32>,
     wrap: bool,
     opaque: bool,
+    has_mipmaps: bool,
 ) -> vec4<f32> {
     let step = max(length(du), length(dv));
     if (step < 0.95) {
@@ -141,7 +142,7 @@ fn sample_aa(
     // Mip chains are only bound for whole static images. Keep directional taps
     // for narrow footprints so thin edges retain their detail.
     let area = abs(du.x * dv.y - du.y * dv.x);
-    if (textureNumLevels(t) > 1u && area >= 0.5 * step * step) {
+    if (has_mipmaps && area >= 0.5 * step * step) {
         let dim = vec2<f32>(size);
         let c = textureSampleGrad(t, linear_sampler, uv / dim, du / dim, dv / dim) * 255.0;
         return select(c, vec4<f32>(c.rgb, 255.0), opaque);
@@ -206,7 +207,8 @@ fn div255(x: f32) -> f32 {
             if (filter_mode > 2.5) {
                 pm = sample_bicubic_ar(image, in.uv, size, lo, hi, wrap, opaque);
             } else {
-                pm = sample_aa(image, in.uv, du, dv, size, lo, hi, wrap, opaque);
+                let has_mipmaps = (flags & 512u) != 0u;
+                pm = sample_aa(image, in.uv, du, dv, size, lo, hi, wrap, opaque, has_mipmaps);
             }
             if (opaque) {
                 texel = vec4<f32>(clamp(pm.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), 255.0);

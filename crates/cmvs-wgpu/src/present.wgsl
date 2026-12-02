@@ -71,7 +71,11 @@ fn sample_position(pixel: vec2<i32>) -> SamplePosition {
     let divisor = 2 * span;
     // Euclidean division keeps exact texel centers and the clamp neighborhood
     // in sync with the CPU even when the scale ratio is inexact in f32.
-    let quotient = (numerator - select(vec2<i32>(0), divisor - 1, numerator < vec2<i32>(0))) / divisor;
+    let adjust = vec2<i32>(
+        select(0, divisor.x - 1, numerator.x < 0),
+        select(0, divisor.y - 1, numerator.y < 0),
+    );
+    let quotient = (numerator - adjust) / divisor;
     let remainder = numerator - quotient * divisor;
     return SamplePosition((size - 1) / 2 + quotient, vec2<f32>(remainder) / vec2<f32>(divisor));
 }
@@ -112,7 +116,10 @@ fn filter_axis(base: vec2<i32>, axis: vec2<i32>, position: SamplePosition, strai
 fn clamp_ringing(color: vec4<f32>, position: SamplePosition) -> vec4<f32> {
     // Match the CPU's adjacent premultiplied texel range, after both passes.
     let low = position.low;
-    let high = low + select(vec2<i32>(0), vec2<i32>(1), position.fraction != vec2<f32>(0.0));
+    let high = low + vec2<i32>(
+        select(0, 1, position.fraction.x != 0.0),
+        select(0, 1, position.fraction.y != 0.0),
+    );
     let a = premultiplied(texel(original, low));
     let b = premultiplied(texel(original, vec2<i32>(high.x, low.y)));
     let c = premultiplied(texel(original, vec2<i32>(low.x, high.y)));

@@ -115,10 +115,15 @@ impl Cpz3Index {
         }
         let mut bytes = vec![0; layout.index_bytes as usize];
         reader.read_exact(&mut bytes)?;
-        if cpz3_checksum(&bytes) != layout.index_checksum_raw {
-            return Err(FormatError("CPZ3 index checksum mismatch").into());
-        }
+        let checksum_ok = cpz3_checksum(&bytes) == layout.index_checksum_raw;
         crypt(&mut bytes, word(&header[16..]) ^ INDEX_KEY_MASK, false);
+        let structural_err = |msg: &'static str| -> ArchiveError {
+            if checksum_ok {
+                FormatError(msg).into()
+            } else {
+                FormatError("CPZ3 index checksum mismatch").into()
+            }
+        };
         let mut entries = Vec::new();
         let mut entry_keys = Vec::new();
         let directory: std::sync::Arc<[u8]> = [].into();
@@ -126,26 +131,26 @@ impl Cpz3Index {
         for _ in 0..layout.file_count {
             let remaining = &bytes[offset..];
             if remaining.len() < 25 {
-                return Err(FormatError("truncated CPZ3 file record").into());
+                return Err(structural_err("truncated CPZ3 file record"));
             }
             let length = word(remaining) as usize;
             let rec = remaining
                 .get(..length)
                 .filter(|b| b.len() >= 25)
-                .ok_or(FormatError("CPZ3 record exceeds index or is too short"))?;
+                .ok_or_else(|| structural_err("CPZ3 record exceeds index or is too short"))?;
             let name_bytes = &rec[24..];
             let end = name_bytes
                 .iter()
                 .position(|&b| b == 0)
-                .ok_or(FormatError("unterminated CPZ3 filename"))?;
+                .ok_or_else(|| structural_err("unterminated CPZ3 filename"))?;
             if end == 0 || end > 4096 {
-                return Err(FormatError("invalid CPZ3 filename length").into());
+                return Err(structural_err("invalid CPZ3 filename length"));
             }
             let size = word(&rec[4..]);
             // The x86 reader uses only the low offset word at +8, not +12.
             let absolute = layout.data_offset + u64::from(word(&rec[8..]));
             if absolute + u64::from(size) > file_bytes {
-                return Err(FormatError("CPZ3 resource exceeds archive length").into());
+                return Err(structural_err("CPZ3 resource exceeds archive length"));
             }
             entries.push(Entry {
                 directory: directory.clone(),
@@ -223,5 +228,64 @@ impl Cpz3Index {
         }
         crypt(&mut bytes, self.entry_keys[index], false);
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn build_cpz3(index_checksum_override: Option<u32>, corrupt_index: bool) -> Vec<u8> {
+        let key: u32 = 0x1234_5678;
+        let entry_key: u32 = 0x00ab_cdef;
+        let mut resource = b"hello cpz3".to_vec();
+        let plain = resource.clone();
+        crypt(&mut resource, entry_key, true);
+        let entry_checksum = cpz3_checksum(&resource);
+
+        let name = b"test.txt\0";
+        let rec_len = (24 + name.len()) as u32;
+        let mut index = Vec::new();
+        index.extend(rec_len.to_le_bytes());
+        index.extend((plain.len() as u32).to_le_bytes());
+        index.extend(0u32.to_le_bytes()); // offset low
+        index.extend(0u32.to_le_bytes()); // offset high
+        index.extend(entry_checksum.to_le_bytes());
+        index.extend((entry_key ^ FILE_KEY_MASK).to_le_bytes());
+        index.extend(name);
+        if corrupt_index {
+            index.fill(0xff);
+        }
+        crypt(&mut index, key, true);
+        let index_checksum = index_checksum_override.unwrap_or_else(|| cpz3_checksum(&index));
+
+        let mut raw = b"CPZ3".to_vec();
+        raw.extend((1u32 ^ 0x5e9c4f37).to_le_bytes());
+        raw.extend(((index.len() as u32) ^ 0xf32aed17).to_le_bytes());
+        raw.extend(index_checksum.to_le_bytes());
+        raw.extend((key ^ INDEX_KEY_MASK).to_le_bytes());
+        raw.extend(&index);
+        raw.extend(&resource);
+        raw
+    }
+
+    #[test]
+    fn repacked_cpz3_with_stale_index_checksum_still_reads_valid_entries() {
+        let raw = build_cpz3(Some(0xdead_beef), false);
+        let mut cursor = Cursor::new(raw);
+        let archive = Cpz3Index::read(&mut cursor).expect("structurally valid CPZ3 should load");
+        assert_eq!(archive.entries().len(), 1);
+        assert_eq!(archive.entries()[0].name, b"test.txt");
+        let data = archive.read_entry_verified(&mut cursor, 0).expect("entry read");
+        assert_eq!(data, b"hello cpz3");
+    }
+
+    #[test]
+    fn corrupt_cpz3_index_with_bad_checksum_reports_checksum_mismatch() {
+        let raw = build_cpz3(Some(0xdead_beef), true);
+        let mut cursor = Cursor::new(raw);
+        let err = Cpz3Index::read(&mut cursor).expect_err("corrupt CPZ3 must fail");
+        assert_eq!(err.to_string(), "CPZ3 index checksum mismatch");
     }
 }

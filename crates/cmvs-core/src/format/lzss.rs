@@ -8,7 +8,18 @@
 use crate::{FormatError, MAX_PAYLOAD};
 
 pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, FormatError> {
-    if expected > MAX_PAYLOAD {
+    let output = decode_bounded(input, expected)?;
+    if output.len() != expected {
+        return Err(FormatError("LZSS decoded length differs from header"));
+    }
+    Ok(output)
+}
+
+/// Decompresses an LZSS stream up to `limit` bytes, stopping cleanly when the
+/// input ends. Used for fan-repacked PS2A scripts whose header `decoded_size`
+/// is an upper bound rather than the exact decoded length.
+pub fn decode_bounded(input: &[u8], limit: usize) -> Result<Vec<u8>, FormatError> {
+    if limit > MAX_PAYLOAD {
         return Err(FormatError(
             "decoded size exceeds research allocation limit",
         ));
@@ -17,7 +28,7 @@ pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, FormatError> {
     let mut write = 0x7df;
     let mut cursor = 0;
     let mut flags = 0u16;
-    let mut output = Vec::with_capacity(expected);
+    let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(8)));
     while cursor < input.len() {
         flags >>= 1;
         if flags & 0x100 == 0 {
@@ -29,7 +40,7 @@ pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, FormatError> {
                 .get(cursor)
                 .ok_or(FormatError("truncated LZSS literal"))?;
             cursor += 1;
-            if output.len() == expected {
+            if output.len() == limit {
                 return Err(FormatError("LZSS output exceeds declared size"));
             }
             output.push(value);
@@ -42,7 +53,7 @@ pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, FormatError> {
             cursor += 2;
             let offset = usize::from(pair[0]) | (usize::from(pair[1] & 0xe0) << 3);
             let length = usize::from(pair[1] & 31) + 2;
-            if length > expected - output.len() {
+            if length > limit - output.len() {
                 return Err(FormatError("LZSS reference exceeds declared size"));
             }
             for i in 0..length {
@@ -52,9 +63,6 @@ pub fn decode(input: &[u8], expected: usize) -> Result<Vec<u8>, FormatError> {
                 write = (write + 1) & 0x7ff;
             }
         }
-    }
-    if output.len() != expected {
-        return Err(FormatError("LZSS decoded length differs from header"));
     }
     Ok(output)
 }
