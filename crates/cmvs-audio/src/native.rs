@@ -6,7 +6,8 @@ use cmvs_core::{
     host::audio::AudioRequest, host::audio::CVNS_SE_CHANNELS, host::audio::MovieAudioClock,
     host::audio::SE_CHANNELS, host::audio::SePlayback, host::audio::VOICE_CHANNELS,
     host::audio::VoiceActivity, host::audio::VoiceCompressor, host::audio::VoiceDucking,
-    host::audio::VoiceDuckingSettings, host::filesystem::resolve_under,
+    host::audio::VoiceDuckingSettings, host::filesystem::HostFs,
+    host::filesystem::resolve_under_with_fs,
     host::resources::ArchiveEntryKey, host::resources::ResourceArchives,
     host::resources::ResourceKind, host::resources::ResourceSource,
 };
@@ -20,15 +21,36 @@ use rodio::{
 use std::{
     collections::{BTreeMap, VecDeque},
     error::Error,
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+/// Monotonic millisecond clock callback for fade envelopes and voice ducking.
+pub type MonotonicClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_now_ms() -> u64 {
+    0
+}
+
+fn default_clock() -> MonotonicClock {
+    Arc::new(default_now_ms)
+}
 
 type Fault = Arc<Mutex<Option<String>>>;
 /// 0x1400892f0's per-chunk path for a sound with an attached compressor.
@@ -170,15 +192,18 @@ pub struct Envelope {
     from: f32,
     to: f32,
     ms: u32,
-    started: Instant,
+    started_ms: u64,
 }
 impl Envelope {
     pub fn new(from: f32, to: f32, ms: u32) -> Self {
+        Self::new_at(from, to, ms, default_now_ms())
+    }
+    pub fn new_at(from: f32, to: f32, ms: u32, started_ms: u64) -> Self {
         Self {
             from,
             to,
             ms,
-            started: Instant::now(),
+            started_ms,
         }
     }
     pub fn value_at(&self, elapsed_ms: u32) -> f32 {
@@ -187,11 +212,12 @@ impl Envelope {
         }
         self.from + (self.to - self.from) * (elapsed_ms.min(self.ms) as f32 / self.ms as f32)
     }
-    fn value(&self) -> f32 {
-        self.value_at(self.started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
+    fn value_at_clock(&self, now_ms: u64) -> f32 {
+        let elapsed = now_ms.saturating_sub(self.started_ms).min(u64::from(u32::MAX)) as u32;
+        self.value_at(elapsed)
     }
-    fn finished(&self) -> bool {
-        self.started.elapsed().as_millis() >= u128::from(self.ms)
+    fn finished_at_clock(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_ms) >= u64::from(self.ms)
     }
 }
 struct Channel {
@@ -382,6 +408,7 @@ pub struct NativeAudio {
     mixer_gain: Arc<AtomicU32>,
     host_control: HostAudioControl,
     root: PathBuf,
+    fs: Arc<dyn HostFs>,
     paths: BTreeMap<(u16, u32), Vec<u8>>,
     archives: ResourceArchives,
     audio_cache: AudioCache,
@@ -395,7 +422,8 @@ pub struct NativeAudio {
     channel15: Option<Channel>,
     device_fault: Fault,
     voice_ducking: VoiceDucking,
-    ducking_clock: Instant,
+    clock: MonotonicClock,
+    ducking_origin_ms: u64,
     mixer: Mixer,
     // Channels must drop before the device stream.
     #[cfg(feature = "native")]
@@ -416,6 +444,13 @@ impl PcmOutput {
                 .map_or(0, |x| (x * 32768.0).clamp(-32768.0, 32767.0) as i16);
         }
     }
+
+    /// Fills `out` with interleaved floating-point samples in `[-1.0, 1.0]`.
+    pub fn fill_f32(&mut self, out: &mut [f32]) {
+        for sample in out {
+            *sample = self.0.next().map_or(0.0, |x| x.clamp(-1.0, 1.0));
+        }
+    }
 }
 impl NativeAudio {
     /// Plays through the default system output device.
@@ -429,7 +464,13 @@ impl NativeAudio {
             })
             .open_sink_or_fallback()?;
         stream.log_on_drop(false);
-        let mut audio = Self::with_mixer(root, stream.mixer().clone(), fault)?;
+        let mut audio = Self::with_mixer_fs(
+            root,
+            Arc::new(cmvs_core::host::filesystem::StdFs),
+            stream.mixer().clone(),
+            fault,
+            default_clock(),
+        )?;
         audio._device = Some(stream);
         Ok(audio)
     }
@@ -440,20 +481,42 @@ impl NativeAudio {
         rate: u32,
         channels: u16,
     ) -> Result<(Self, PcmOutput), Box<dyn Error + Send + Sync>> {
+        Self::pull_with_fs_and_clock(
+            root,
+            Arc::new(cmvs_core::host::filesystem::StdFs),
+            rate,
+            channels,
+            default_clock(),
+        )
+    }
+    /// Mixes into a host-pulled stream backed by a custom [`HostFs`] and monotonic clock,
+    /// enabling full CMVS/CVNS audio on browser/WASM hosts without OS audio or `Instant`.
+    pub fn pull_with_fs_and_clock(
+        root: &Path,
+        fs: Arc<dyn HostFs>,
+        rate: u32,
+        channels: u16,
+        clock: MonotonicClock,
+    ) -> Result<(Self, PcmOutput), Box<dyn Error + Send + Sync>> {
         let (mixer, source) = rodio::mixer::mixer(
             rodio::ChannelCount::new(channels).ok_or("output channel count is zero")?,
             rodio::SampleRate::new(rate).ok_or("output sample rate is zero")?,
         );
         Ok((
-            Self::with_mixer(root, mixer, Arc::default())?,
+            Self::with_mixer_fs(root, fs, mixer, Arc::default(), clock)?,
             PcmOutput(source),
         ))
     }
-    fn with_mixer(
+    fn with_mixer_fs(
         root: &Path,
+        fs: Arc<dyn HostFs>,
         mixer: Mixer,
         fault: Fault,
+        clock: MonotonicClock,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let canonical = fs.canonicalize(root)?;
+        let archives = ResourceArchives::with_fs(&canonical, Arc::clone(&fs))?;
+        let ducking_origin_ms = clock();
         Ok(Self {
             preloaded: std::array::from_fn(|_| None),
             output_enabled: Arc::new(AtomicBool::new(true)),
@@ -461,9 +524,10 @@ impl NativeAudio {
             host_control: HostAudioControl {
                 active: Arc::new(AtomicBool::new(true)),
             },
-            root: root.canonicalize()?,
+            root: canonical,
+            fs,
             paths: BTreeMap::new(),
-            archives: ResourceArchives::new(root)?,
+            archives,
             audio_cache: AudioCache::default(),
             se: (0..CVNS_SE_CHANNELS).map(|_| None).collect(),
             aux_se: std::array::from_fn(|_| None),
@@ -473,11 +537,15 @@ impl NativeAudio {
             channel15: None,
             device_fault: fault,
             voice_ducking: VoiceDucking::default(),
-            ducking_clock: Instant::now(),
+            clock,
+            ducking_origin_ms,
             mixer,
             #[cfg(feature = "native")]
             _device: None,
         })
+    }
+    fn now_ms(&self) -> u64 {
+        (self.clock)()
     }
     pub fn host_control(&self) -> HostAudioControl {
         self.host_control.clone()
@@ -614,7 +682,8 @@ impl NativeAudio {
         let (sink, queue) = Player::new();
         sink.pause();
         let gain = volume.min(256) as f32 / 256.0;
-        let envelope = (fade_ms != 0).then(|| Envelope::new(0.0, 1.0, fade_ms));
+        let now_ms = self.now_ms();
+        let envelope = (fade_ms != 0).then(|| Envelope::new_at(0.0, 1.0, fade_ms, now_ms));
         sink.set_volume(if envelope.is_some() { 0.0 } else { gain });
         let bytes = program.bytes.clone();
         let source = StreamSource {
@@ -647,20 +716,26 @@ impl NativeAudio {
             pan,
         }
     }
-    fn fade(channel: &mut Option<Channel>, ms: u32) {
+    fn fade(channel: &mut Option<Channel>, ms: u32, now_ms: u64) {
         if let Some(channel) = channel
             && !channel.release_at_end
         {
-            let from = channel.envelope.as_ref().map_or(1.0, Envelope::value);
-            channel.envelope = Some(Envelope::new(from, 0.0, ms));
+            let from = channel
+                .envelope
+                .as_ref()
+                .map_or(1.0, |env| env.value_at_clock(now_ms));
+            channel.envelope = Some(Envelope::new_at(from, 0.0, ms, now_ms));
             channel.release_at_end = true;
         }
     }
-    fn set_gain(channel: &mut Channel, gain: f32) {
+    fn set_gain(channel: &mut Channel, gain: f32, now_ms: u64) {
         channel.sink.set_volume(
             gain * channel.duck_gain
                 * channel.script_gain
-                * channel.envelope.as_ref().map_or(1.0, Envelope::value),
+                * channel
+                    .envelope
+                    .as_ref()
+                    .map_or(1.0, |env| env.value_at_clock(now_ms)),
         );
         channel.gain = gain;
     }
@@ -669,13 +744,14 @@ impl NativeAudio {
         channel: u8,
         kind: &str,
         multiplier: u32,
+        now_ms: u64,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let slot = slots
             .get_mut(usize::from(channel))
             .ok_or_else(|| format!("{kind} channel out of range"))?;
         if let Some(sound) = slot {
             sound.script_gain = multiplier as f32 / 256.0;
-            Self::set_gain(sound, sound.gain);
+            Self::set_gain(sound, sound.gain, now_ms);
         }
         Ok(())
     }
@@ -694,16 +770,22 @@ impl NativeAudio {
             channel.sink.get_pos().as_millis().min(u128::from(u32::MAX)) as u32,
         ))
     }
-    fn tick_channel(channel: &mut Option<Channel>) -> Result<(), Box<dyn Error + Send + Sync>> {
+    fn tick_channel(
+        channel: &mut Option<Channel>,
+        now_ms: u64,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let Some(current) = channel else {
             return Ok(());
         };
         current.check()?;
         if let Some(fade) = current.envelope {
-            current
-                .sink
-                .set_volume(current.gain * current.duck_gain * current.script_gain * fade.value());
-            if fade.finished() {
+            current.sink.set_volume(
+                current.gain
+                    * current.duck_gain
+                    * current.script_gain
+                    * fade.value_at_clock(now_ms),
+            );
+            if fade.finished_at_clock(now_ms) {
                 if current.release_at_end {
                     *channel = None;
                 } else {
@@ -720,7 +802,8 @@ impl AudioBackend for NativeAudio {
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Self::set_slot_script_gain(&mut self.se, channel, "SE", multiplier)
+        let now_ms = self.now_ms();
+        Self::set_slot_script_gain(&mut self.se, channel, "SE", multiplier, now_ms)
     }
     fn preload(&mut self, slot: u8, name: &[u8]) -> Result<bool, Box<dyn Error + Send + Sync>> {
         let index = usize::from(slot);
@@ -859,6 +942,7 @@ impl AudioBackend for NativeAudio {
             if *volume > 256 {
                 continue;
             }
+            let now_ms = self.now_ms();
             let channel = match index {
                 0..=1 => &mut self.bgm[index],
                 2 => &mut self.movie,
@@ -867,7 +951,7 @@ impl AudioBackend for NativeAudio {
                 _ => &mut self.se[index - 9],
             };
             if let Some(channel) = channel {
-                Self::set_gain(channel, *volume as f32 / 256.0);
+                Self::set_gain(channel, *volume as f32 / 256.0, now_ms);
             }
         }
         Ok(())
@@ -945,7 +1029,8 @@ impl AudioBackend for NativeAudio {
         candidate
             .pan
             .store(current.pan.load(Ordering::Relaxed), Ordering::Relaxed);
-        Self::set_gain(&mut candidate, current.gain);
+        let now_ms = self.now_ms();
+        Self::set_gain(&mut candidate, current.gain, now_ms);
         // All fallible preparation precedes replacing the old device channel.
         self.se[slot] = Some(candidate);
         self.se[slot].as_ref().unwrap().sink.play();
@@ -959,11 +1044,12 @@ impl AudioBackend for NativeAudio {
         Ok(())
     }
     fn fade_out_voice(&mut self, channel: u8, ms: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let now_ms = self.now_ms();
         let channel = self
             .voice
             .get_mut(usize::from(channel))
             .ok_or("voice channel out of range")?;
-        Self::fade(channel, ms);
+        Self::fade(channel, ms, now_ms);
         Ok(())
     }
     fn play_voice(&mut self, request: &AudioRequest) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -989,11 +1075,12 @@ impl AudioBackend for NativeAudio {
         Ok(())
     }
     fn fade_out_se(&mut self, channel: u8, ms: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let now_ms = self.now_ms();
         let channel = self
             .se
             .get_mut(usize::from(channel))
             .ok_or("SE channel out of range")?;
-        Self::fade(channel, ms);
+        Self::fade(channel, ms, now_ms);
         Ok(())
     }
     fn play_bgm(&mut self, request: &AudioRequest) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1049,7 +1136,8 @@ impl AudioBackend for NativeAudio {
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Self::set_slot_script_gain(&mut self.voice, channel, "voice", multiplier)
+        let now_ms = self.now_ms();
+        Self::set_slot_script_gain(&mut self.voice, channel, "voice", multiplier, now_ms)
     }
     fn set_voice_pan(&mut self, channel: u8, pan: i32) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(sound) = self
@@ -1112,7 +1200,8 @@ impl AudioBackend for NativeAudio {
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Self::set_slot_script_gain(&mut self.aux_se, channel, "auxiliary SE", multiplier)
+        let now_ms = self.now_ms();
+        Self::set_slot_script_gain(&mut self.aux_se, channel, "auxiliary SE", multiplier, now_ms)
     }
     fn set_cvns_volumes(
         &mut self,
@@ -1121,36 +1210,38 @@ impl AudioBackend for NativeAudio {
         voice: Option<u32>,
         aux: Option<u32>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let now_ms = self.now_ms();
         if let Some(volume) = bgm.filter(|&v| v <= 256) {
             for channel in self.bgm.iter_mut().flatten() {
-                Self::set_gain(channel, volume as f32 / 256.0);
+                Self::set_gain(channel, volume as f32 / 256.0, now_ms);
             }
         }
         for &(index, volume) in se {
             if volume <= 256
                 && let Some(Some(channel)) = self.se.get_mut(usize::from(index))
             {
-                Self::set_gain(channel, volume as f32 / 256.0);
+                Self::set_gain(channel, volume as f32 / 256.0, now_ms);
             }
         }
         if let Some(volume) = voice.filter(|&v| v <= 256) {
             for channel in self.voice.iter_mut().flatten() {
-                Self::set_gain(channel, volume as f32 / 256.0);
+                Self::set_gain(channel, volume as f32 / 256.0, now_ms);
             }
         }
         if let Some(volume) = aux.filter(|&v| v <= 256) {
             for channel in self.aux_se.iter_mut().flatten() {
-                Self::set_gain(channel, volume as f32 / 256.0);
+                Self::set_gain(channel, volume as f32 / 256.0, now_ms);
             }
         }
         Ok(())
     }
     fn fade_out_bgm(&mut self, channel: u8, ms: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let now_ms = self.now_ms();
         let channel = self
             .bgm
             .get_mut(usize::from(channel))
             .ok_or("BGM channel out of range")?;
-        Self::fade(channel, ms);
+        Self::fade(channel, ms, now_ms);
         Ok(())
     }
     fn stop_bgm(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1173,7 +1264,8 @@ impl AudioBackend for NativeAudio {
         if *size as usize > MAX_PAYLOAD {
             return Err("movie Ogg resource exceeds limit".into());
         }
-        let mut file = File::open(resolve_under(&self.root, path)?)?;
+        let resolved = resolve_under_with_fs(&*self.fs, &self.root, path)?;
+        let mut file = self.fs.open_read(&resolved)?;
         if offset
             .checked_add(u64::from(*size))
             .is_none_or(|end| file.metadata().map_or(true, |m| end > m.len()))
@@ -1202,15 +1294,16 @@ impl AudioBackend for NativeAudio {
                 .is_some_and(|c| !c.sink.is_paused() && !c.sink.empty()),
             fading_out: c.as_ref().is_some_and(|c| c.release_at_end),
         });
+        let now_ms = self.now_ms();
         let duck = self
             .voice_ducking
-            .update(self.ducking_clock.elapsed().as_millis() as u32, &voices)
+            .update(now_ms.saturating_sub(self.ducking_origin_ms) as u32, &voices)
             as f32
             / 256.0;
         for channel in self.bgm.iter_mut().flatten() {
             if channel.duck_gain != duck {
                 channel.duck_gain = duck;
-                Self::set_gain(channel, channel.gain);
+                Self::set_gain(channel, channel.gain, now_ms);
             }
         }
         let mut first_error = None;
@@ -1220,7 +1313,7 @@ impl AudioBackend for NativeAudio {
             .chain(&mut self.voice)
             .chain(&mut self.aux_se)
         {
-            if let Err(error) = Self::tick_channel(channel) {
+            if let Err(error) = Self::tick_channel(channel, now_ms) {
                 *channel = None;
                 first_error.get_or_insert(error);
             } else if channel.as_ref().is_some_and(|c| c.sink.empty()) {
@@ -1233,7 +1326,7 @@ impl AudioBackend for NativeAudio {
             .chain(&mut self.bgm)
             .chain([&mut self.movie])
         {
-            if let Err(error) = Self::tick_channel(channel) {
+            if let Err(error) = Self::tick_channel(channel, now_ms) {
                 *channel = None;
                 first_error.get_or_insert(error);
             }
@@ -1424,16 +1517,17 @@ impl NativeAudio {
             }
             program.push_validated_secondary(sec_bytes);
         }
+        let now_ms = self.now_ms();
         let mut candidate = self.prepare(program, *volume, *fade_ms);
         candidate.duck_gain = self.voice_ducking.gain() as f32 / 256.0;
-        Self::set_gain(&mut candidate, (*volume).min(256) as f32 / 256.0);
+        Self::set_gain(&mut candidate, (*volume).min(256) as f32 / 256.0, now_ms);
         for current in self.bgm.iter_mut().flatten() {
-            Self::set_gain(current, (*volume).min(256) as f32 / 256.0);
+            Self::set_gain(current, (*volume).min(256) as f32 / 256.0, now_ms);
         }
         if *fade_ms == 0 {
             self.bgm = [None, None];
         } else {
-            Self::fade(&mut self.bgm[*previous as usize], *fade_ms);
+            Self::fade(&mut self.bgm[*previous as usize], *fade_ms, now_ms);
         }
         self.bgm[*channel as usize] = Some(candidate);
         self.bgm[*channel as usize].as_ref().unwrap().sink.play();

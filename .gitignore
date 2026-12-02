@@ -28,3 +28,6 @@ __pycache__/
 *.til
 /platforms/apple/*.xcodeproj/
 /platforms/apple/*.xcframework/
+/build/
+/dist/
+/platform/retrom/node_modules/

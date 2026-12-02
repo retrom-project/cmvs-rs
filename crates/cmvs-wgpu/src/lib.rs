@@ -158,12 +158,17 @@ impl GpuFrame {
                     waker.wake();
                 }
             });
+        // On WebGL2 (`wgpu::Backend::Gl`), wgpu-core drives map_async callbacks via `device.poll`.
+        // On WebGPU this is a harmless no-op.
+        let _ = self.device.poll(wgpu::PollType::Poll);
         std::future::poll_fn(|cx| {
             let mut state = state.lock().expect("readback lock");
             if let Some(result) = state.0.take() {
                 std::task::Poll::Ready(result)
             } else {
                 state.1 = Some(cx.waker().clone());
+                drop(state);
+                let _ = self.device.poll(wgpu::PollType::Poll);
                 std::task::Poll::Pending
             }
         })
@@ -687,6 +692,7 @@ pub struct Renderer {
     errors: Arc<Mutex<Option<String>>>,
     anti_aliasing: bool,
     render_scale: RenderScale,
+    supports_rgba16f_rt: bool,
     viewport_size: Option<[u32; 2]>,
     last_composition: Option<(FrameKey, GpuFrame)>,
     draw_bytes: Vec<u8>,
@@ -730,12 +736,20 @@ impl Renderer {
                 ..Default::default()
             })
             .await?;
-        let mut required_limits = wgpu::Limits::default();
+        let mut required_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+        } else {
+            wgpu::Limits::default()
+        };
         // The scene shader passes only UVs between stages. Some Metal adapters
         // expose 15 locations, one fewer than the WebGPU default.
         required_limits.max_inter_stage_shader_variables = required_limits
             .max_inter_stage_shader_variables
             .min(adapter.limits().max_inter_stage_shader_variables);
+        let supports_rgba16f_rt = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
         let use_f16 = allow_f16 && adapter.features().contains(wgpu::Features::SHADER_F16);
         let required_features = if use_f16 {
             wgpu::Features::SHADER_F16
@@ -940,6 +954,7 @@ impl Renderer {
             errors,
             anti_aliasing: false,
             render_scale: RenderScale::Original,
+            supports_rgba16f_rt,
             viewport_size: None,
             last_composition: None,
             draw_bytes: Vec::new(),
@@ -975,6 +990,9 @@ impl Renderer {
     }
     pub fn render_scale(&self) -> RenderScale {
         self.render_scale
+    }
+    pub fn supports_rgba16f_render_target(&self) -> bool {
+        self.supports_rgba16f_rt
     }
     /// Updates the physical presentation viewport hint used by [`RenderScale::Auto`].
     pub fn set_viewport_size(&mut self, viewport: Option<[u32; 2]>) {

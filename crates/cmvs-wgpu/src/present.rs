@@ -13,7 +13,7 @@ pub(super) struct Scaling {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
-    intermediate_pipeline: wgpu::RenderPipeline,
+    intermediate_pipeline: Option<wgpu::RenderPipeline>,
     intermediate: Option<Shared<Texture>>,
     buffer: wgpu::Buffer,
     data: Option<[u8; 48]>,
@@ -32,9 +32,13 @@ impl Scaling {
             .retain(|group| group.image.strong_count() != 0 && group.original.strong_count() != 0);
     }
 
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        supports_rgba16f_rt: bool,
+    ) -> Self {
         let (layout, pipeline, blit_pipeline, intermediate_pipeline) =
-            scaling_pipelines(device, format);
+            scaling_pipelines(device, format, supports_rgba16f_rt);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scaling parameters"),
             size: 48,
@@ -132,7 +136,14 @@ impl Scaling {
         let [width, height] = source.size();
         // Shader filter selectors are independent of the game's numbered modes.
         // Keep these in sync with the constants in present.wgsl.
-        let (shader_filter, anti_ringing) = match filter {
+        let effective_filter = if self.intermediate_pipeline.is_none()
+            && !matches!(filter, ScaleFilter::Nearest | ScaleFilter::Bilinear)
+        {
+            ScaleFilter::Bilinear
+        } else {
+            filter
+        };
+        let (shader_filter, anti_ringing) = match effective_filter {
             ScaleFilter::Nearest => (0, false),
             ScaleFilter::Bilinear => (1, false),
             ScaleFilter::Keys => (2, false),
@@ -159,10 +170,11 @@ impl Scaling {
         let visible_height = (ys.end - ys.start) as u32;
         let same_size = [width, height] == [view.width, view.height];
         let mut intermediate = None;
-        if !matches!(filter, ScaleFilter::Nearest | ScaleFilter::Bilinear)
+        if !matches!(effective_filter, ScaleFilter::Nearest | ScaleFilter::Bilinear)
             && !same_size
             && visible_width > 0
             && visible_height > 0
+            && self.intermediate_pipeline.is_some()
         {
             // Choose the smaller intermediate, with the cropped margins omitted.
             let vertical_first = u64::from(visible_width) * u64::from(height)
@@ -190,10 +202,14 @@ impl Scaling {
             }
             let binding = self.bind(device, source, source);
             let image = self.intermediate.as_ref().expect("intermediate texture");
+            let intermediate_pipeline = self
+                .intermediate_pipeline
+                .as_ref()
+                .expect("checked intermediate pipeline");
             encode_scale(
                 encoder,
                 &image.view,
-                &self.intermediate_pipeline,
+                intermediate_pipeline,
                 &binding,
                 None,
             );
@@ -299,7 +315,11 @@ impl Presenter {
             .ok_or("no GPU surface configuration")?;
         config.format = format;
         config.view_formats.clear();
-        let scaling = Scaling::new(&renderer.device, format);
+        let scaling = Scaling::new(
+            &renderer.device,
+            format,
+            renderer.supports_rgba16f_render_target(),
+        );
         Ok(Self {
             surface: Some(surface),
             lost: false,
@@ -464,11 +484,12 @@ impl Presenter {
 fn scaling_pipelines(
     device: &wgpu::Device,
     view_format: wgpu::TextureFormat,
+    supports_rgba16f_rt: bool,
 ) -> (
     wgpu::BindGroupLayout,
     wgpu::RenderPipeline,
     wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
+    Option<wgpu::RenderPipeline>,
 ) {
     let texture = |binding| wgpu::BindGroupLayoutEntry {
         binding,
@@ -552,7 +573,7 @@ fn scaling_pipelines(
             },
             view_format,
         ),
-        pipeline("fs_intermediate", wgpu::TextureFormat::Rgba16Float),
+        supports_rgba16f_rt.then(|| pipeline("fs_intermediate", wgpu::TextureFormat::Rgba16Float)),
     )
 }
 
@@ -573,9 +594,14 @@ pub(crate) fn scale_image(
     renderer.bindings.clear();
     let source = renderer.texture(image, Sampling::default())?;
     let target = renderer.canvases.acquire(&renderer.device, size);
-    let scaling = renderer
-        .scaling
-        .get_or_insert_with(|| Scaling::new(&renderer.device, wgpu::TextureFormat::Rgba8Unorm));
+    let supports_rgba16f = renderer.supports_rgba16f_render_target();
+    let scaling = renderer.scaling.get_or_insert_with(|| {
+        Scaling::new(
+            &renderer.device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            supports_rgba16f,
+        )
+    });
     scaling.draw(
         &renderer.device,
         &renderer.queue,
@@ -617,7 +643,11 @@ mod tests {
         )
         .unwrap();
         let source = gpu.preview_image(&image).unwrap();
-        let mut scaling = Scaling::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut scaling = Scaling::new(
+            &gpu.device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            gpu.supports_rgba16f_render_target(),
+        );
         let mut frames = Vec::new();
         // Exercise both pass orders, exact sample centers, single-axis resizing,
         // letterbox, crop, and centered identity scaling.
@@ -676,7 +706,7 @@ mod tests {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             format,
         );
-        Scaling::new(&gpu.device, format).draw(
+        Scaling::new(&gpu.device, format, gpu.supports_rgba16f_render_target()).draw(
             &gpu.device,
             &gpu.queue,
             &source.target,
