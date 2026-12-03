@@ -303,6 +303,7 @@ impl RetromCmvsEngine {
     /// clicking / skip transitions finish within a single frame instead of timer ping-ponging.
     /// Returns: 0 = budget exhausted, 1 = frame completed, 2 = quit, 3 = inactive.
     #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn step_gpu(
         &mut self,
         delta_ms: u32,
@@ -374,6 +375,7 @@ impl RetromCmvsEngine {
     }
 
     /// Synchronous CPU stepping with in-Worker slice coalescing and retained zero-copy buffer.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_cpu(
         &mut self,
         delta_ms: u32,
