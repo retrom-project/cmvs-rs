@@ -4,13 +4,13 @@ use crate::vm::dispatch::handlers::input::{
     root_list_input,
 };
 use crate::vm::dispatch::handlers::media::{
-    root_audio, root_movie_player, root_movie_scene, root_movie_start, root_movie_state,
+    root_audio, root_movie_player, root_movie_scene, root_movie_start, root_movie_state, se_gain,
 };
 use crate::vm::dispatch::handlers::platform::{
     root_capture, root_capture_device, root_font_dialog, root_platform,
 };
 use crate::vm::dispatch::handlers::scene::{
-    create_falling_billboards, create_fragments, root_camera, root_change_image,
+    create_falling_billboards, create_fragments, create_rain, root_camera, root_change_image,
     root_effect_objects, root_effects, root_images, root_mask_images, root_quake, root_scene,
     root_sequence, root_strip, root_wait_camera, root_wait_change, root_wait_fade, root_wait_mask,
     root_wait_quake, root_wait_strip,
@@ -2247,6 +2247,12 @@ pub static ROOT: &[Entry] = &[
         handler: root_camera,
     },
     Entry {
+        command: 0x7d,
+        name: "move camera XYZ with roll",
+        capability: Capability::Camera,
+        handler: root_camera,
+    },
+    Entry {
         command: 0x9c,
         name: "camera effect",
         capability: Capability::Camera,
@@ -2437,6 +2443,12 @@ pub static ROOT: &[Entry] = &[
         name: "SE position",
         capability: Capability::Audio,
         handler: root_audio,
+    },
+    Entry {
+        command: 0xb8,
+        name: "SE gain multiplier",
+        capability: Capability::Audio,
+        handler: se_gain,
     },
     Entry {
         command: 0xba,
@@ -2755,6 +2767,12 @@ pub static ROOT: &[Entry] = &[
         name: "create falling billboard effect",
         capability: Capability::ParticleImages,
         handler: create_falling_billboards,
+    },
+    Entry {
+        command: 0x2a4,
+        name: "create rain streak effect",
+        capability: Capability::ParticleImages,
+        handler: create_rain,
     },
     Entry {
         command: 0x2a8,

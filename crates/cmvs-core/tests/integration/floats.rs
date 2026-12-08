@@ -449,3 +449,123 @@ fn negative_frame_offsets_reach_below_the_call_frame_as_signed_values() {
     assert!(vm.step().is_err());
     assert_eq!(vm.state().result, Some(41));
 }
+
+#[test]
+fn float_expressions_read_write_and_roll_back_script_data_and_indexed_operands() {
+    let indexed_tag = |tag: u16, base: u32, idx: i32| {
+        let mut bytes = tag.to_le_bytes().to_vec();
+        bytes.extend(base.to_le_bytes());
+        bytes.extend(expr(0x200, vec![scalar(0x100, idx as u32)]));
+        bytes
+    };
+    let mut data = Vec::new();
+    data.extend((-7i32).to_le_bytes()); // offset 0: data int (0x104 / 0x105[0])
+    data.extend(12i32.to_le_bytes()); // offset 4: data int (0x105[1])
+    data.extend(2.5f32.to_bits().to_le_bytes()); // offset 8: data float (0x12e / 0x12f[0])
+    data.extend((-4.25f32).to_bits().to_le_bytes()); // offset 12: data float (0x12f[1])
+
+    let mut code = Vec::new();
+    // Reserve 16 bytes on frame: [0]=int 10, [4]=int 20, [8]=f32 1.25, [12]=f32 3.5.
+    reserve(&mut code, 4, 10);
+    reserve(&mut code, 4, 20);
+    reserve(&mut code, 4, 1.25f32.to_bits());
+    reserve(&mut code, 4, 3.5f32.to_bits());
+    // 1) Read 0x104 (data int -7 -> -7.0) + 0x12e (data float 2.5) -> write into 0x12e (-4.5).
+    code.extend(expr(
+        0x202,
+        vec![
+            scalar(0x12e, 8),
+            scalar(0x104, 0),
+            scalar(0x12e, 8),
+            op(0x163),
+            op(0x170),
+        ],
+    ));
+    // 2) Write truncated float into 0x104: data[0] = (int)(-4.5 + 1.25) = -3.
+    code.extend(expr(
+        0x202,
+        vec![
+            scalar(0x104, 0),
+            scalar(0x12e, 8),
+            indexed_tag(0x12d, 8, 0),
+            op(0x163),
+            op(0x170),
+        ],
+    ));
+    // 3) Read indexed data int 0x105[1] (12.0) + data float 0x12f[1] (-4.25) + frame int 0x109[1] (20.0) + frame float 0x12d[1] (3.5) = 31.25,
+    //    store into 0x12f[1].
+    code.extend(expr(
+        0x202,
+        vec![
+            indexed_tag(0x12f, 8, 1),
+            indexed_tag(0x105, 0, 1),
+            indexed_tag(0x12f, 8, 1),
+            op(0x163),
+            indexed_tag(0x109, 0, 1),
+            op(0x163),
+            indexed_tag(0x12d, 8, 1),
+            op(0x163),
+            op(0x170),
+        ],
+    ));
+    // 4) Failed write to 0x12e followed by out-of-bounds 0x104 must roll back data[8].
+    code.extend(expr(
+        0x202,
+        vec![
+            scalar(0x12e, 8),
+            float(999.0),
+            op(0x170),
+            scalar(0x104, 64),
+            op(0x163),
+        ],
+    ));
+
+    let mut payload = 0u32.to_le_bytes().to_vec();
+    payload.extend(&code);
+    payload.extend(&data);
+    let mut raw = b"PS2A".to_vec();
+    for n in [
+        48,
+        0,
+        0,
+        1,
+        code.len() as u32,
+        data.len() as u32,
+        0,
+        0,
+        0,
+        payload.len() as u32,
+        0,
+    ] {
+        raw.extend(n.to_le_bytes());
+    }
+    raw.extend(payload.iter().map(|b| b.rotate_left(1).wrapping_add(124)));
+    let script = Script::decode(&raw).unwrap();
+    let mut vm = Machine::new(&script).unwrap();
+    for _ in 0..7 {
+        vm.step().unwrap();
+    }
+    assert_eq!(vm.state().result, Some(31.25f32.to_bits()));
+    assert_eq!(
+        i32::from_le_bytes(vm.script_data()[0..4].try_into().unwrap()),
+        -3
+    );
+    assert_eq!(
+        u32::from_le_bytes(vm.script_data()[8..12].try_into().unwrap()),
+        (-4.5f32).to_bits()
+    );
+    assert_eq!(
+        u32::from_le_bytes(vm.script_data()[12..16].try_into().unwrap()),
+        31.25f32.to_bits()
+    );
+
+    // Step 4 fails on out-of-bounds data read and rolls back data[8] cleanly.
+    let pc = vm.pc();
+    assert!(vm.step().is_err());
+    assert_eq!(vm.pc(), pc);
+    assert_eq!(
+        u32::from_le_bytes(vm.script_data()[8..12].try_into().unwrap()),
+        (-4.5f32).to_bits()
+    );
+    assert_eq!(vm.state().result, Some(31.25f32.to_bits()));
+}

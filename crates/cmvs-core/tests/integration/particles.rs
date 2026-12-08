@@ -199,6 +199,73 @@ fn rain_binding_preserves_pending_arguments_and_rng_on_image_failure() {
     assert!(vm.pending_system().is_none());
     assert_eq!(random, CrtRandom::new(0));
 }
+
+#[test]
+fn rain_0x22a4_dispatches_on_root_across_verified_modes_and_rejects_invalid_mode() {
+    let registry = cmvs_core::profile::Registry::builtin();
+    for id in ["cmvs-20071117", "cmvs-20160201"] {
+        let profile = registry.profile(id).unwrap();
+        assert_eq!(profile.semantics(0x2a4), Semantics::Root);
+        let mut scene = SceneHost::for_profile(profile);
+        let mut source = Images::default();
+        let mut random = CrtRandom::new(0);
+        for mode in [0x0100u32, 0x0460, 0x1180, 0x12a0] {
+            let mut code = vec![];
+            command(
+                &mut code,
+                0x22a4,
+                &[
+                    0,
+                    0x8000_0000,
+                    mode,
+                    0f32.to_bits(),
+                    0f32.to_bits(),
+                    (-15.0f32).to_bits(),
+                    250.0f32.to_bits(),
+                    2,
+                ],
+            );
+            let program = script(&code);
+            let mut vm = Machine::new(&program).unwrap();
+            vm.state_mut().set_string(0, b"particle.pb3").unwrap();
+            pending(&mut vm);
+            assert_eq!(
+                run_as(Semantics::Root, &mut vm, &mut scene, &mut source, &mut random).unwrap(),
+                Some(Flow::Done)
+            );
+            assert_eq!(vm.stack().len_bytes(), 0);
+            scene
+                .advance_effect_pools(10, &mut random, &Default::default())
+                .unwrap();
+        }
+        // Invalid mode nibble (0x90) fails without consuming stack arguments.
+        let mut code = vec![];
+        command(
+            &mut code,
+            0x22a4,
+            &[
+                0,
+                0x8000_0000,
+                0x0090,
+                0f32.to_bits(),
+                0f32.to_bits(),
+                0f32.to_bits(),
+                250.0f32.to_bits(),
+                2,
+            ],
+        );
+        let program = script(&code);
+        let mut vm = Machine::new(&program).unwrap();
+        vm.state_mut().set_string(0, b"particle.pb3").unwrap();
+        pending(&mut vm);
+        let before = (vm.pc(), vm.pending_system(), vm.stack().len_bytes());
+        assert!(run_as(Semantics::Root, &mut vm, &mut scene, &mut source, &mut random).is_err());
+        assert_eq!(
+            (vm.pc(), vm.pending_system(), vm.stack().len_bytes()),
+            before
+        );
+    }
+}
 fn run(
     vm: &mut Machine,
     scene: &mut SceneHost,

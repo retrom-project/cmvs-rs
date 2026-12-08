@@ -307,7 +307,6 @@ fn se_gain_uses_bound_dispatch_without_consuming_results_or_changing_channel_rec
             let mut vm = Machine::new(&program).unwrap();
             pending(&mut vm);
             vm.state_mut().set_system_integer(0, 123).unwrap();
-            assert_eq!(run(&mut vm, &mut audio, &mut backend).unwrap(), None);
             assert_eq!(
                 dispatch::run(
                     semantics,
@@ -641,4 +640,46 @@ fn background_audio_errors_preserve_state_and_allow_retry() {
             audio.sync_output_activity(false, &mut backend).unwrap();
         }
     }
+}
+
+#[test]
+fn se_gain_0x20b8_dispatches_on_root_for_cmvs_20071117_and_base() {
+    use cmvs_core::profile::Registry;
+    for id in ["cmvs-20071117", "cmvs-20160201"] {
+        assert_eq!(
+            Registry::builtin().profile(id).unwrap().semantics(0xb8),
+            Semantics::Root
+        );
+    }
+    let mut audio = AudioHost::default();
+    let mut backend = RecordingAudio::default();
+    let mut code = vec![];
+    command(&mut code, 0x20b8, &[1, 64]);
+    command(&mut code, 0x20b8, &[6, 64]);
+    let program = script(&code);
+    let mut vm = Machine::new(&program).unwrap();
+    vm.state_mut().set_system_integer(0, 99).unwrap();
+    pending(&mut vm);
+    assert_eq!(
+        run(&mut vm, &mut audio, &mut backend).unwrap(),
+        Some(Flow::Done)
+    );
+    assert_eq!(
+        backend.requests(),
+        &[AudioRequest::SetSeGain {
+            channel: 1,
+            multiplier: 64
+        }]
+    );
+    assert_eq!(vm.state().system_integer(0), Some(99));
+    assert_eq!(vm.stack().len_bytes(), 0);
+
+    // Out-of-range SE channel fails before consuming arguments.
+    pending(&mut vm);
+    let before = (vm.pc(), vm.pending_system(), vm.stack().len_bytes());
+    assert!(run(&mut vm, &mut audio, &mut backend).is_err());
+    assert_eq!(
+        (vm.pc(), vm.pending_system(), vm.stack().len_bytes()),
+        before
+    );
 }

@@ -1442,6 +1442,8 @@ impl State {
             ),
             FloatCell::FrameInt(offset) => env.load(offset, pc, op)? as i32 as f32,
             FloatCell::FrameFloat(offset) => f32::from_bits(env.load(offset, pc, op)?),
+            FloatCell::DataInt(offset) => env.load_data(offset) as f32,
+            FloatCell::DataFloat(offset) => f32::from_bits(env.load_data(offset) as u32),
             FloatCell::System(index) => match index {
                 0..=6 => self
                     .system_integer(index)
@@ -1496,6 +1498,14 @@ impl State {
             FloatCell::FrameFloat(offset) => {
                 return env.store(offset, value.to_bits(), journal, pc, op);
             }
+            FloatCell::DataInt(offset) => {
+                env.store_data(offset, truncate(value), journal);
+                return Ok(());
+            }
+            FloatCell::DataFloat(offset) => {
+                env.store_data(offset, value.to_bits() as i32, journal);
+                return Ok(());
+            }
             FloatCell::Value(_) => Err("assignment requires a writable variable"),
         }
         .map_err(|why| boxed_error(pc, op, why))
@@ -1522,18 +1532,106 @@ impl State {
                     tag: 0x12a, raw, ..
                 } => stack.push(FloatCell::Value(f32::from_bits(*raw))),
                 Term::Scalar {
+                    pc,
+                    tag: 0x10e,
+                    raw,
+                } => {
+                    let target = env.labels.get(*raw as usize).ok_or_else(|| {
+                        boxed_error(*pc, 0x10e, "label operand index out of bounds")
+                    })?;
+                    stack.push(FloatCell::Value(*target as f32));
+                }
+                Term::Scalar {
                     tag: 0x10f, raw, ..
                 } => stack.push(FloatCell::System(*raw)),
                 Term::Scalar {
                     pc,
-                    tag: tag @ (0x103 | 0x108 | 0x129 | 0x12c),
+                    tag: tag @ (0x103 | 0x108 | 0x10a | 0x129 | 0x12c),
                     raw,
                 } => {
                     let offset = env.offset(*tag, *raw, *pc)?;
-                    stack.push(if matches!(tag, 0x103 | 0x108) {
+                    stack.push(if matches!(tag, 0x103 | 0x108 | 0x10a) {
                         FloatCell::FrameInt(offset)
                     } else {
                         FloatCell::FrameFloat(offset)
+                    });
+                }
+                Term::Scalar {
+                    pc,
+                    tag: tag @ (0x104 | 0x106 | 0x12e),
+                    raw,
+                } => {
+                    let offset = env.data_offset(*raw, *pc, *tag)?;
+                    stack.push(if *tag == 0x12e {
+                        FloatCell::DataFloat(offset)
+                    } else {
+                        FloatCell::DataInt(offset)
+                    });
+                }
+                Term::Indexed {
+                    pc,
+                    tag:
+                        tag @ (0x105
+                        | 0x107
+                        | 0x109
+                        | 0x10b
+                        | 0x110
+                        | 0x111
+                        | 0x112
+                        | 0x113
+                        | 0x12d
+                        | 0x12f),
+                    base,
+                    stride,
+                    indices,
+                } => {
+                    let two_d = matches!(tag, 0x111 | 0x113);
+                    let raw = match indices.as_slice() {
+                        [first] if !two_d => {
+                            let idx =
+                                self.evaluate(first, 1, env, &mut scratch.int_stack, journal)?;
+                            base.wrapping_add((idx as u32).wrapping_mul(u32::from(*stride)))
+                        }
+                        [first, second] if two_d => {
+                            let idx0 =
+                                self.evaluate(first, 1, env, &mut scratch.int_stack, journal)?;
+                            let idx1 =
+                                self.evaluate(second, 1, env, &mut scratch.int_stack, journal)?;
+                            base.wrapping_add((idx0 as u32).wrapping_mul(u32::from(*stride)))
+                                .wrapping_add((idx1 as u32).wrapping_mul(4))
+                        }
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                if two_d {
+                                    "2D array operand needs two indices"
+                                } else {
+                                    "array operand needs one index"
+                                },
+                            ));
+                        }
+                    };
+                    let (is_frame, is_float, resolved_tag) = match tag {
+                        0x105 => (false, false, 0x104),
+                        0x110 => (false, false, 0x106),
+                        0x107 | 0x111 => (false, false, 0x107),
+                        0x109 => (true, false, 0x108),
+                        0x112 => (true, false, 0x10a),
+                        0x10b | 0x113 => (true, false, 0x10b),
+                        0x12d => (true, true, 0x12c),
+                        0x12f => (false, true, 0x12e),
+                        _ => unreachable!("matched above"),
+                    };
+                    stack.push(match (is_frame, is_float) {
+                        (true, false) => FloatCell::FrameInt(env.offset(resolved_tag, raw, *pc)?),
+                        (true, true) => FloatCell::FrameFloat(env.offset(resolved_tag, raw, *pc)?),
+                        (false, false) => {
+                            FloatCell::DataInt(env.data_offset(raw, *pc, resolved_tag)?)
+                        }
+                        (false, true) => {
+                            FloatCell::DataFloat(env.data_offset(raw, *pc, resolved_tag)?)
+                        }
                     });
                 }
                 Term::Nested {
@@ -1644,6 +1742,8 @@ enum FloatCell {
     System(u32),
     FrameInt(usize),
     FrameFloat(usize),
+    DataInt(usize),
+    DataFloat(usize),
 }
 
 /// Float operators of 0x140066e60; bitwise, remainder and shifts truncate both sides first.
