@@ -517,12 +517,14 @@ fn camera_motion_wait_natural_finish_and_skip_follow_input_short_circuit_rules()
 fn camera_motion_bad_mode_or_short_parameters_preserve_active_move_stack_and_results() {
     use cmvs_core::{host::input::ActionInput, render::fade::SkipGate};
     for (opcode, args) in [
-        (0x206b, vec![2, f(1.0), f(2.0), 100]),
+        (0x206b, vec![3, f(1.0), f(2.0), 100]),
         (0x206c, vec![u32::MAX, 0, 0, 0, 100]),
-        (0x206d, vec![2, 0, 100]),
+        (0x206d, vec![3, 0, 100]),
+        (0x207d, vec![3, 0, f(1.0), f(2.0), f(3.0), f(4.0), 100]),
         (0x206b, vec![0, 0]),
         (0x206c, vec![0, 0, 0, 0]),
         (0x206d, vec![0]),
+        (0x207d, vec![0, 0, f(1.0), f(2.0), f(3.0), f(4.0)]),
         (0x2068, vec![]),
         (0x2069, vec![]),
     ] {
@@ -557,4 +559,124 @@ fn camera_motion_bad_mode_or_short_parameters_preserve_active_move_stack_and_res
             assert_eq!(vm.stack().len_bytes(), args.len() * 4);
         }
     }
+}
+
+#[test]
+fn camera_move_roll_0x207d_and_sine_ease_in_mode_two_match_native_arithmetic() {
+    use cmvs_core::{
+        profile::{Registry, Semantics},
+        vm::dispatch::{self, Flow, Hosts},
+    };
+    let hundredths = |v: f32| ((v * 100.0) as i32) as f32 / 100.0;
+    for id in ["cmvs-20071117", "cmvs-20160201"] {
+        assert_eq!(
+            Registry::builtin().profile(id).unwrap().semantics(0x7d),
+            Semantics::Root
+        );
+    }
+    // 0x207d with mode 2 (sine ease-in) and flag 1 sets words[22] = 0x2602_0202
+    // (0x0202_0202 | 0x2000_0000 | 0x0400_0000), interpolates XYZ via
+    // delta - hundredths(cos(rad(hundredths(t*90/d)))*delta) + base,
+    // holds roll until finish, and snaps roll to words[28] on completion.
+    let mut code = vec![];
+    call(&mut code, 0x2062, &[f(1.25), f(2.5), f(3.75)]);
+    call(&mut code, 0x2063, &[f(15.0)]);
+    call(
+        &mut code,
+        0x207d,
+        &[2, 1, f(11.259), f(12.509), f(23.759), f(45.129), 400],
+    );
+    let program = script(&code);
+    let mut vm = Machine::new(&program).unwrap();
+    let mut host = CameraHost::default();
+    for _ in 0..3 {
+        pending(&mut vm);
+        assert_eq!(
+            dispatch::run(
+                Semantics::Root,
+                &mut vm,
+                &mut Hosts {
+                    camera: Some(&mut host),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            Some(Flow::Done)
+        );
+    }
+    assert_eq!(vm.stack().len_bytes(), 0);
+    let cam = host.camera(0).unwrap();
+    assert_eq!(cam.words[21], 1);
+    assert_eq!(cam.words[22], 0x2602_0202);
+    assert_eq!(
+        [23, 24, 25, 28].map(|i| cam.float(i)),
+        [11.25, 12.5, 23.75, 45.12]
+    );
+    assert_eq!(cam.words[29], 400);
+    assert_eq!(cam.float(14), 15.0);
+    assert_eq!(cam.float(35), 15.0);
+
+    // Advance halfway (200 / 400 ms -> deg = 45.0).
+    host.advance_frame(200);
+    let expected_axis = |base: f32, target: f32| {
+        let delta = target - base;
+        let deg = hundredths((200.0 * 90.0) / 400.0);
+        let rad = f64::from((deg / 180.0) * std::f32::consts::PI);
+        (delta - hundredths((rad.cos() * f64::from(delta)) as f32)) + base
+    };
+    assert_eq!(
+        move_xyz(&host),
+        [
+            expected_axis(1.25, 11.25),
+            expected_axis(2.5, 12.5),
+            expected_axis(3.75, 23.75),
+        ]
+    );
+    // Roll does not interpolate mid-move; it snaps when the move finishes.
+    assert_eq!(host.camera(0).unwrap().float(14), 15.0);
+    host.advance_frame(200);
+    assert!(!host.moving());
+    assert_eq!(move_xyz(&host), [11.25, 12.5, 23.75]);
+    assert_eq!(host.camera(0).unwrap().float(14), 45.12);
+
+    // 0x207d flag=0 omits bit 26; 0x2068(0) cancels without snapping roll while 0x2068(1) snaps it.
+    let mut code = vec![];
+    call(
+        &mut code,
+        0x207d,
+        &[0, 0, f(5.0), f(6.0), f(7.0), f(90.0), 400],
+    );
+    call(&mut code, 0x2068, &[0]);
+    call(
+        &mut code,
+        0x207d,
+        &[1, 0, f(8.0), f(9.0), f(10.0), f(120.5), 400],
+    );
+    call(&mut code, 0x2068, &[1]);
+    call(&mut code, 0x206c, &[2, f(20.0), f(30.0), f(40.0), 400]);
+    let program = script(&code);
+    let mut vm = Machine::new(&program).unwrap();
+    let mut host = CameraHost::default();
+    pending(&mut vm);
+    host.shared_state(&mut vm).unwrap();
+    assert_eq!(host.camera(0).unwrap().words[22], 0x2000_0000);
+    pending(&mut vm);
+    host.shared_state(&mut vm).unwrap();
+    assert!(!host.moving());
+    assert_eq!(host.camera(0).unwrap().float(14), 0.0);
+
+    pending(&mut vm);
+    host.shared_state(&mut vm).unwrap();
+    assert_eq!(host.camera(0).unwrap().words[22], 0x2101_0101);
+    pending(&mut vm);
+    host.shared_state(&mut vm).unwrap();
+    assert!(!host.moving());
+    assert_eq!(host.camera(0).unwrap().float(14), 120.5);
+
+    // 0x206c also supports mode 2 (0x0002_0202).
+    pending(&mut vm);
+    host.shared_state(&mut vm).unwrap();
+    assert_eq!(host.camera(0).unwrap().words[22], 0x0002_0202);
+    host.advance_frame(400);
+    assert_eq!(move_xyz(&host), [20.0, 30.0, 40.0]);
 }

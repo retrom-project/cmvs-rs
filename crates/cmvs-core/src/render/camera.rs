@@ -9,7 +9,7 @@
 // 0x2060..0x2065 select camera 0 (0x140027070). Modes 2/3 render through
 // 0x140020340 -> 0x14004ef40. Supported types are 3 and hash-bound variants 1/2.
 // 0x2056 queries projected coordinates; 0x2126 reads device size at +1968 -> +8.
-// Camera 0 motion covers linear and quadratic ease-out; scene_render applies roll.
+// Camera 0 motion covers linear, quadratic ease-out, and sine ease-in; scene_render applies roll.
 use crate::{
     host::input::ActionInput,
     render::fade::SkipGate,
@@ -123,6 +123,19 @@ impl Camera {
                         value as i32
                     };
                     target - (integer as f32 / 100.0)
+                }
+                // 0x14004fc10 -> 0x140025310 (cos at 0x140156000): sine ease-in via
+                // delta - hundredths(cos(rad(hundredths(time * 90 / total))) * delta) + base.
+                2 => {
+                    let delta = target - base;
+                    let degrees = hundredths((time * 90.0) / total);
+                    let radians = if degrees == 0.0 {
+                        0.0
+                    } else {
+                        f64::from((degrees / 180.0) * std::f32::consts::PI)
+                    };
+                    let offset = hundredths((radians.cos() * f64::from(delta)) as f32);
+                    (delta - offset) + base
                 }
                 _ => unreachable!("only validated camera move modes may start"),
             };
@@ -533,7 +546,7 @@ impl CameraHost {
         for (i, arg) in args.iter_mut().take(count).enumerate() {
             *arg = call.argument((i + 1) * 4, argument_names(call.command)[i])?;
         }
-        if args[0] > 1 {
+        if args[0] > 2 {
             return Err(fail("camera motion interpolation mode is not implemented"));
         }
         let mut target: [u32; 3] = self.cameras[0].words[1..4].try_into().expect("XYZ");
@@ -551,9 +564,53 @@ impl CameraHost {
         Ok(())
     }
 
+    /// 0x207d / 0x1400700e0 -> 0x14004f9a0 (and cmvs-20071117 0x442b30 -> 0x42e700).
+    /// Camera 0 only: mode, flag, XYZ, target roll, and duration. Sets bit 29 so roll snaps on
+    /// completion/stop_move(true) and bit 26 when flag is nonzero.
+    fn start_move_roll(&mut self, call: &mut Call<'_>) -> Result<(), DecodeError> {
+        let (pc, command) = (call.pc, call.command);
+        let fail = |why| error(pc, command + 0x2000, why);
+        let mut args = [0; 7];
+        for (i, arg) in args.iter_mut().enumerate() {
+            *arg = call.argument((i + 1) * 4, argument_names(command)[i])?;
+        }
+        if args[0] > 2 {
+            return Err(fail("camera motion interpolation mode is not implemented"));
+        }
+        let target = [args[2], args[3], args[4]]
+            .map(|bits| hundredths(f32::from_bits(bits)).to_bits());
+        let roll = hundredths(f32::from_bits(args[5])).to_bits();
+        call.complete(0x401c)?;
+        let camera = &mut self.cameras[0];
+        let mut mode_word = match args[0] {
+            0 => 0,
+            1 => 0x0101_0101,
+            2 => 0x0202_0202,
+            _ => unreachable!("validated above"),
+        } | 0x2000_0000;
+        if args[1] != 0 {
+            mode_word |= 0x0400_0000;
+        }
+        camera.words[22] = mode_word;
+        camera.words[23..26].copy_from_slice(&target);
+        camera.words.copy_within(12..14, 26);
+        camera.words[28] = roll;
+        camera.words[29] = args[6];
+        camera.words.copy_within(1..4, 30);
+        camera.words.copy_within(12..15, 33);
+        camera.words[36] = 0;
+        camera.words[MOVING] = 1;
+        Ok(())
+    }
+
     fn commit_move(&mut self, target: [u32; 3], mode: u32, duration: u32) {
         let camera = &mut self.cameras[0];
-        camera.words[22] = if mode == 0 { 0 } else { 0x00010101 };
+        camera.words[22] = match mode {
+            0 => 0,
+            1 => 0x0001_0101,
+            2 => 0x0002_0202,
+            _ => unreachable!("validated before commit"),
+        };
         camera.words[23..26].copy_from_slice(&target);
         camera.words.copy_within(12..15, 26);
         camera.words[29] = duration;
@@ -577,7 +634,7 @@ impl CameraHost {
         if finish || duration == 0 {
             self.cameras[0].words[1..4].copy_from_slice(&target);
         } else {
-            if mode > 1 {
+            if mode > 2 {
                 return Err(error(
                     pc,
                     0x2287,
@@ -652,6 +709,9 @@ impl CameraHost {
         // 0x206e only through the cmvs-20070119 variant (0x434960 -> 0x422780: X only).
         if matches!(call.command, 0x6b..=0x6e) {
             return self.start_move(call);
+        }
+        if call.command == 0x7d {
+            return self.start_move_roll(call);
         }
         if matches!(call.command, 0x6a) {
             // 0x206a / 0x14006fe80 -> camera 0 (0x140027070) -> 0x14004f5a0.
@@ -930,8 +990,13 @@ impl CameraSnapshotFormat {
         if words.len() != expected {
             return Err("camera record length disagrees with its mode");
         }
-        // The low three bytes select linear (0) or eased (1) motion for each axis.
-        if body == 31 && words[18] != 0 && words[19] & 0x00fe_fefe != 0 {
+        // The low three bytes select linear (0), quadratic ease-out (1), or sine ease-in (2) per axis.
+        if body == 31
+            && words[18] != 0
+            && [0, 8, 16]
+                .into_iter()
+                .any(|shift| (words[19] >> shift) & 0xff > 2)
+        {
             return Err("unsupported saved camera interpolation mode");
         }
         let camera = &mut camera.words;
@@ -982,6 +1047,7 @@ fn argument_names(command: u16) -> &'static [&'static str] {
         0x6c => &["mode", "x", "y", "z", "duration"],
         0x6d => &["mode", "y", "duration"],
         0x6e => &["mode", "x", "duration"],
+        0x7d => &["mode", "flag", "x", "y", "z", "roll", "duration"],
         0x9c => &["camera index", "effect"],
         0x261 => &["angle x"],
         0x262 => &["angle y"],
@@ -1003,7 +1069,7 @@ mod tests {
         let mut target = Camera::default();
         let original = target.words;
         for shift in [0, 8, 16] {
-            source.words[22] = 2 << shift;
+            source.words[22] = 3 << shift;
             let record = CameraSnapshotFormat::V3.encode(&source);
             assert!(
                 CameraSnapshotFormat::V3
@@ -1012,6 +1078,12 @@ mod tests {
             );
             assert_eq!(target.words, original);
         }
+        source.words[22] = 0x2602_0202;
+        let record = CameraSnapshotFormat::V3.encode(&source);
+        CameraSnapshotFormat::V3
+            .restore(&mut target, &record)
+            .unwrap();
+        assert_eq!(target.words[22], 0x2602_0202);
     }
 
     #[test]

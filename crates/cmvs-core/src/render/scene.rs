@@ -797,21 +797,27 @@ impl ObjectImage {
     }
     pub(crate) fn apply_filter(&mut self, parameters: [u32; 3]) -> Result<(), crate::FormatError> {
         let [mode, color, extra] = parameters;
-        if !matches!(mode, 1 | 2 | 17 | 256 | 512) {
+        if !matches!(mode, 1 | 2 | 17 | 256 | 258 | 512 | 514) {
             return Err(crate::FormatError(
-                "image filter mode not implemented; only modes 1, 2, 17, 256 and 512 are verified",
+                "image filter mode not implemented; only modes 1, 2, 17, 256, 258, 512 and 514 are verified",
             ));
         }
-        // Hapymaher 0x14002c6e0: modes 256/512 filter rows with triangular/uniform
-        // weights, including alpha. Sampling starts at -radius even if it skips the centre.
-        if matches!(mode, 256 | 512) {
-            let pixels = filter_rows(&self.pixels, mode == 256, extra)?;
+        // Original BGRA, ours RGBA. Colour modes leave alpha untouched.
+        let [b, g, r, _] = color.to_le_bytes();
+        // Base 0x140033530 / Aoitori 0x140037ac0 / Hapymaher 0x140031ee0:
+        // modes 256/512 filter rows with triangular/uniform weights, including alpha;
+        // modes 258 (0x102) and 514 (0x202) apply mode-2 RGB scaling to the blurred bytes.
+        if matches!(mode, 256 | 258 | 512 | 514) {
+            let blurred = filter_rows(&self.pixels, matches!(mode, 256 | 258), extra)?;
+            let pixels = if matches!(mode, 258 | 514) {
+                filter_color_pixels(&blurred, 2, [r, g, b])
+            } else {
+                blurred
+            };
             self.pixels = RgbaImage::new(self.pixels.width(), self.pixels.height(), pixels)?;
             self.filter = Some(parameters);
             return Ok(());
         }
-        // Original BGRA, ours RGBA. Colour modes leave alpha untouched.
-        let [b, g, r, _] = color.to_le_bytes();
         let src = self.pixels.pixels();
         let pixels = filter_color_pixels(src, mode, [r, g, b]);
         self.pixels = if self.pixels.is_opaque() {
@@ -1556,6 +1562,10 @@ impl SceneConfig {
                     InspectedBuild::Cmvs20071117
                         | InspectedBuild::Cmvs20090815
                         | InspectedBuild::Cmvs20100314
+                        | InspectedBuild::Cmvs20110525
+                        | InspectedBuild::Cmvs20150405
+                        | InspectedBuild::Cmvs20160201
+                        | InspectedBuild::Cmvs20171129
                 )
             ),
             allow_rotation_hold: build == Some(InspectedBuild::Cmvs20070119),
@@ -1637,7 +1647,8 @@ impl SceneHost {
     }
 
     fn supports_image_filter_mode(&self, mode: u32) -> bool {
-        matches!(mode, 2 | 17 | 256 | 512) || mode == 1 && self.config.allow_filter_mode_one
+        matches!(mode, 2 | 17 | 256 | 258 | 512 | 514)
+            || mode == 1 && self.config.allow_filter_mode_one
     }
 
     pub fn screen_size(&self) -> [u32; 2] {
@@ -2498,7 +2509,7 @@ impl SceneHost {
             let extra = call.argument(20, "filter extra")?;
             if !self.supports_image_filter_mode(mode) {
                 return Err(fail(
-                    "image filter mode not implemented; only modes 2, 17, 256 and 512 are verified",
+                    "image filter mode not implemented; only modes 1, 2, 17, 256, 258, 512 and 514 are verified",
                 )
                 .into());
             }
@@ -2978,6 +2989,64 @@ mod filter_tests {
             for n in edges {
                 assert_eq!(fast.div(n), n / d, "n={n}, d={d}");
             }
+        }
+    }
+
+    #[test]
+    fn composite_blur_color_filters_258_and_514_match_two_pass_and_mode_one_profiles() {
+        let mut raw = Vec::new();
+        for x in 0..24u8 {
+            raw.extend_from_slice(&[
+                x.wrapping_mul(11),
+                x.wrapping_mul(7).wrapping_add(30),
+                255u8.wrapping_sub(x.wrapping_mul(9)),
+                100u8.wrapping_add(x.wrapping_mul(5)),
+            ]);
+        }
+        let make = || ObjectImage {
+            filter: None,
+            name: Vec::new(),
+            pixels: RgbaImage::new(24, 1, raw.clone()).unwrap(),
+            alpha: true,
+            surface: false,
+        };
+        let color = 0x00c8_6440u32; // BGRA bytes: B=0x40, G=0x64, R=0xc8
+        let extra = 0x0002_0010u32; // radius=16, step=2
+        for (composite, blur_mode) in [(258u32, 256u32), (514u32, 512u32)] {
+            let mut two_pass = make();
+            two_pass.apply_filter([blur_mode, 0, extra]).unwrap();
+            two_pass.apply_filter([2, color, 0]).unwrap();
+
+            let mut single = make();
+            single.apply_filter([composite, color, extra]).unwrap();
+            assert_eq!(single.pixels.pixels(), two_pass.pixels.pixels());
+            assert_eq!(single.filter, Some([composite, color, extra]));
+
+            let mut cache = CachingSource(Default::default(), true);
+            let mut cached = make();
+            cached
+                .apply_filter_cached([composite, color, extra], &mut cache)
+                .unwrap();
+            assert_eq!(cached.pixels.pixels(), single.pixels.pixels());
+            assert_eq!(cache.0.len(), 1);
+        }
+
+        let registry = crate::profile::Registry::builtin();
+        for id in [
+            "cmvs-20071117",
+            "cmvs-20110525",
+            "cmvs-20150405",
+            "cmvs-20160201",
+            "cmvs-20171129",
+        ] {
+            let scene = SceneHost::for_profile(registry.profile(id).unwrap());
+            for mode in [1u32, 2, 17, 256, 258, 512, 514] {
+                assert!(
+                    scene.supports_image_filter_mode(mode),
+                    "{id} should support filter mode {mode}"
+                );
+            }
+            assert!(!scene.supports_image_filter_mode(3));
         }
     }
 }
