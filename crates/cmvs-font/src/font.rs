@@ -3,7 +3,7 @@
 use crate::composition::SceneComposition;
 use crate::font_library::FontLibrary;
 use crate::glyph_cache::GlyphCache;
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont, VariableFont, point};
 use cmvs_core::{
     FormatError, TextEncoding,
     render::camera::CameraHost,
@@ -265,10 +265,13 @@ fn em_baseline(font: &FontVec, size: u32) -> Result<f32, &'static str> {
 const METRICS_CACHE_CAP: usize = 4096;
 const METRICS_FACE_CAP: usize = 16;
 
+type MetricsKey = (TextEncoding, u16, u8);
+type CachedMetric = (Option<u32>, Option<u32>);
+
 struct FaceMetricsCache {
     face: Box<[u8]>,
-    /// `(code, size)` -> `(Option<advance_width>, Option<ink_width>)`
-    glyphs: HashMap<(u16, u8), (Option<u32>, Option<u32>)>,
+    /// `(encoding, code, size)` -> `(Option<advance_width>, Option<ink_width>)`
+    glyphs: HashMap<MetricsKey, CachedMetric>,
 }
 
 #[derive(Default)]
@@ -292,14 +295,28 @@ impl MetricsCache {
         true
     }
 
-    fn get(&self, face: &[u8], code: u16, size: u8) -> Option<(Option<u32>, Option<u32>)> {
+    fn get(
+        &self,
+        face: &[u8],
+        encoding: TextEncoding,
+        code: u16,
+        size: u8,
+    ) -> Option<(Option<u32>, Option<u32>)> {
         self.faces
             .iter()
             .find(|entry| entry.face.as_ref() == face)
-            .and_then(|entry| entry.glyphs.get(&(code, size)).copied())
+            .and_then(|entry| entry.glyphs.get(&(encoding, code, size)).copied())
     }
 
-    fn insert(&mut self, face: &[u8], code: u16, size: u8, advance: Option<u32>, ink: Option<u32>) {
+    fn insert(
+        &mut self,
+        face: &[u8],
+        encoding: TextEncoding,
+        code: u16,
+        size: u8,
+        advance: Option<u32>,
+        ink: Option<u32>,
+    ) {
         if self.total_entries >= METRICS_CACHE_CAP {
             self.total_entries = 0;
             self.faces.clear();
@@ -317,10 +334,13 @@ impl MetricsCache {
             });
             self.faces.last_mut().expect("pushed face bucket")
         };
-        let entry = bucket.glyphs.entry((code, size)).or_insert_with(|| {
-            self.total_entries += 1;
-            (None, None)
-        });
+        let entry = bucket
+            .glyphs
+            .entry((encoding, code, size))
+            .or_insert_with(|| {
+                self.total_entries += 1;
+                (None, None)
+            });
         if let Some(v) = advance {
             entry.0 = Some(v);
         }
@@ -363,23 +383,39 @@ impl PreviewMetrics {
                 (font, cacheable)
             })
     }
-    fn cached_advance(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+    fn cached_advance(
+        &self,
+        face: &[u8],
+        encoding: TextEncoding,
+        code: u16,
+        size: u8,
+        generation: u64,
+    ) -> Option<u32> {
         let mut cache = self.cache.lock().ok()?;
         if !cache.sync(generation) {
             return None;
         }
-        cache.get(face, code, size).and_then(|(adv, _)| adv)
+        cache.get(face, encoding, code, size).and_then(|(adv, _)| adv)
     }
-    fn cached_ink(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+    fn cached_ink(
+        &self,
+        face: &[u8],
+        encoding: TextEncoding,
+        code: u16,
+        size: u8,
+        generation: u64,
+    ) -> Option<u32> {
         let mut cache = self.cache.lock().ok()?;
         if !cache.sync(generation) {
             return None;
         }
-        cache.get(face, code, size).and_then(|(_, ink)| ink)
+        cache.get(face, encoding, code, size).and_then(|(_, ink)| ink)
     }
+    #[allow(clippy::too_many_arguments)]
     fn store_metric(
         &self,
         face: &[u8],
+        encoding: TextEncoding,
         code: u16,
         size: u8,
         generation: u64,
@@ -391,7 +427,7 @@ impl PreviewMetrics {
                 return;
             }
             if cache.sync(generation) {
-                cache.insert(face, code, size, advance, ink);
+                cache.insert(face, encoding, code, size, advance, ink);
             }
         }
     }
@@ -430,6 +466,17 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         face: &[u8],
         code: u16,
         size: u32,
+        bold: bool,
+    ) -> Result<u32, &'static str> {
+        self.advance_width_encoded(self.encoding, face, code, size, bold)
+    }
+
+    fn advance_width_encoded(
+        &self,
+        encoding: TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
         _bold: bool,
     ) -> Result<u32, &'static str> {
         if !(1..=128).contains(&size) {
@@ -437,10 +484,10 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         }
         let generation = self.library_generation.load(Ordering::Acquire);
         let size_key = size as u8;
-        if let Some(width) = self.cached_advance(face, code, size_key, generation) {
+        if let Some(width) = self.cached_advance(face, encoding, code, size_key, generation) {
             return Ok(width);
         }
-        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let ch = character(encoding, code).map_err(|e| e.0)?;
         let (font, cacheable) = self.font(face, ch)?;
         let advance = font
             .as_scaled(em_scale(&font, size)?)
@@ -450,10 +497,11 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         }
         let width = advance.round() as u32;
         if cacheable {
-            self.store_metric(face, code, size_key, generation, Some(width), None);
+            self.store_metric(face, encoding, code, size_key, generation, Some(width), None);
         }
         Ok(width)
     }
+
     fn styled_ink_width(
         &self,
         face: &[u8],
@@ -461,23 +509,45 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         size: u32,
         bold: bool,
     ) -> Result<u32, &'static str> {
-        let width = self.ink_width(face, code, size)?;
+        self.styled_ink_width_encoded(self.encoding, face, code, size, bold)
+    }
+
+    fn styled_ink_width_encoded(
+        &self,
+        encoding: TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
+        bold: bool,
+    ) -> Result<u32, &'static str> {
+        let width = self.ink_width_encoded(encoding, face, code, size)?;
         Ok(if bold && width != 0 {
             (width + 1).min(size)
         } else {
             width
         })
     }
+
     fn ink_width(&self, face: &[u8], code: u16, size: u32) -> Result<u32, &'static str> {
+        self.ink_width_encoded(self.encoding, face, code, size)
+    }
+
+    fn ink_width_encoded(
+        &self,
+        encoding: TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
+    ) -> Result<u32, &'static str> {
         if !(1..=128).contains(&size) {
             return Err("glyph size outside 1..128 preview range");
         }
         let generation = self.library_generation.load(Ordering::Acquire);
         let size_key = size as u8;
-        if let Some(width) = self.cached_ink(face, code, size_key, generation) {
+        if let Some(width) = self.cached_ink(face, encoding, code, size_key, generation) {
             return Ok(width);
         }
-        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let ch = character(encoding, code).map_err(|e| e.0)?;
         let (font, cacheable) = self.font(face, ch)?;
         let id = font.glyph_id(ch);
         let scale = em_scale(&font, size)?;
@@ -485,7 +555,7 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         else {
             return if ch.is_whitespace() {
                 if cacheable {
-                    self.store_metric(face, code, size_key, generation, None, Some(0));
+                    self.store_metric(face, encoding, code, size_key, generation, None, Some(0));
                 }
                 Ok(0)
             } else {
@@ -502,7 +572,15 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
             0
         };
         if cacheable {
-            self.store_metric(face, code, size_key, generation, None, Some(width));
+            self.store_metric(
+                face,
+                encoding,
+                code,
+                size_key,
+                generation,
+                None,
+                Some(width),
+            );
         }
         Ok(width)
     }
@@ -895,8 +973,9 @@ impl FontRenderer {
         if bytes.len() > MAX_FONT_BYTES {
             return Err(FormatError("font exceeds 256 MiB limit"));
         }
-        let font = FontVec::try_from_vec_and_index(bytes, face)
+        let mut font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
+        let _ = font.set_variation(b"wght", 400.0);
         let (cap, bytes) = Self::cache_limits(1.0);
         Ok(Self {
             encoding: TextEncoding::default(),
@@ -918,14 +997,33 @@ impl FontRenderer {
         if bytes.len() > MAX_FONT_BYTES {
             return Err(FormatError("font exceeds 256 MiB limit"));
         }
-        let font = FontVec::try_from_vec_and_index(bytes, face)
+        let mut font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
+        let _ = font.set_variation(b"wght", 400.0);
         self.library
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .add_fallback(Arc::new(font));
         self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+    /// Controls whether the explicit default font takes priority over named game/system faces,
+    /// bumping the shared library generation to invalidate glyph, metrics, and scene caches.
+    pub fn set_font_priority(&self, enabled: bool) -> Result<(), FormatError> {
+        self.library
+            .lock()
+            .map_err(|_| FormatError("font library lock poisoned"))?
+            .set_font_priority(enabled);
+        self.library_generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+    /// Returns whether the explicit default font currently takes priority over named faces.
+    pub fn font_priority(&self) -> Result<bool, FormatError> {
+        Ok(self
+            .library
+            .lock()
+            .map_err(|_| FormatError("font library lock poisoned"))?
+            .font_priority())
     }
     /// Cache entry and byte limits scaled to the current rasterization density.
     /// Keeps the historical 512-entry / 9 MiB budget at 1x while scaling capacity
@@ -1126,6 +1224,7 @@ impl FontRenderer {
             glyph.outline[1],
             u32::from(glyph.bold),
             u32::from(glyph.revision_alpha),
+            u32::from(glyph.unicode_code),
             scale_key,
         ];
         let key = (
@@ -1194,7 +1293,12 @@ impl FontRenderer {
         exact_scale: f32,
         mask: &mut [u8],
     ) -> Result<bool, FormatError> {
-        let ch = character(self.encoding, glyph.code)?;
+        let code_encoding = if glyph.unicode_code {
+            TextEncoding::Utf8
+        } else {
+            self.encoding
+        };
+        let ch = character(code_encoding, glyph.code)?;
         let (font, primary, cacheable) = self
             .library
             .lock()
@@ -1250,7 +1354,12 @@ impl FontRenderer {
         side: usize,
         mask: &mut [u8],
     ) -> Result<bool, FormatError> {
-        let ch = character(self.encoding, glyph.code)?;
+        let code_encoding = if glyph.unicode_code {
+            TextEncoding::Utf8
+        } else {
+            self.encoding
+        };
+        let ch = character(code_encoding, glyph.code)?;
         let (font, primary, cacheable) = self
             .library
             .lock()
@@ -1415,8 +1524,7 @@ impl FontRenderer {
                 (
                     0x12u8,
                     glyph.face.as_ref(),
-                    glyph.bold,
-                    glyph.revision_alpha,
+                    (glyph.bold, glyph.revision_alpha, glyph.unicode_code),
                     glyph.code,
                     glyph.position,
                     glyph.size,
@@ -1427,7 +1535,9 @@ impl FontRenderer {
                     glyph.reveal_width,
                 )
                     .hash(&mut h);
-                if let Some(mask) = messages.glyph_mask(glyph) {
+                if !glyph.unicode_code
+                    && let Some(mask) = messages.glyph_mask(glyph)
+                {
                     (0x13u8, mask.content_digest()).hash(&mut h);
                 }
             }
@@ -1468,6 +1578,7 @@ impl FontRenderer {
                     0x22u8,
                     glyph.face.as_ref(),
                     glyph.revision_alpha,
+                    glyph.unicode_code,
                     glyph.code,
                     glyph.position,
                     glyph.size,
@@ -1556,6 +1667,7 @@ mod tests {
             face: Arc::from(cmvs_core::host::settings::DEFAULT_FONT_FACE),
             bold: false,
             revision_alpha: false,
+            unicode_code: false,
             code,
             position: [0, 0],
             size: 27,
@@ -2642,6 +2754,312 @@ mod tests {
             assert_eq!(draw.source_rect()[2..4], [logical_side, logical_side]);
             assert_eq!(draw.scale(), [1.0, 1.0]);
         }
+    }
+
+    #[test]
+    fn mixed_shift_jis_and_unicode_glyphs_use_distinct_cache_metrics_and_outlines() {
+        use crate::font_library::tests::minimal_ttf_with_box;
+        use cmvs_core::{
+            TextHookProvider,
+            host::input::ActionInput,
+            profile::Semantics,
+            vm::dispatch::{self, Hosts},
+            vm::machine::{Machine, Step},
+        };
+
+        // Default covers 'あ' (U+3042, Shift-JIS 0x82a0) with a small 150x150 box;
+        // fallback covers '芠' (U+82a0, same numeric code 0x82a0 in Unicode) with a 600x700 box.
+        let mut font = FontRenderer::from_bytes(
+            minimal_ttf_with_box("Default", 'あ' as u16, 150, 150),
+            0,
+        )
+        .unwrap()
+        .with_text_encoding(TextEncoding::ShiftJis);
+        font.add_fallback(minimal_ttf_with_box("Fallback", 0x82a0, 600, 700), 0)
+            .unwrap();
+
+        let sjis_glyph = RecordedGlyph {
+            code: 0x82a0,
+            unicode_code: false,
+            size: 32,
+            ..recorded_glyph(0x82a0)
+        };
+        let unicode_glyph = RecordedGlyph {
+            code: 0x82a0,
+            unicode_code: true,
+            size: 32,
+            ..recorded_glyph(0x82a0)
+        };
+
+        let sjis_img = font.rasterize_glyph(&sjis_glyph).unwrap();
+        let unicode_img = font.rasterize_glyph(&unicode_glyph).unwrap();
+        assert_ne!(sjis_img, unicode_img);
+        assert_eq!(font.cache.len(), 2);
+
+        // Scaled high-DPI path also decodes unicode_code via UTF-8.
+        font.set_raster_scale(2.0);
+        let sjis_hi = font.rasterize_glyph(&sjis_glyph).unwrap();
+        let unicode_hi = font.rasterize_glyph(&unicode_glyph).unwrap();
+        assert_ne!(sjis_hi, unicode_hi);
+        font.set_raster_scale(1.0);
+
+        // Encoding-aware GlyphMetrics keep Shift-JIS and UTF-8 widths separate for the same code.
+        let metrics = font.metrics();
+        let sjis_ink = metrics
+            .ink_width_encoded(TextEncoding::ShiftJis, &sjis_glyph.face, 0x82a0, 32)
+            .unwrap();
+        let utf8_ink = metrics
+            .ink_width_encoded(TextEncoding::Utf8, &sjis_glyph.face, 0x82a0, 32)
+            .unwrap();
+        assert!(utf8_ink > sjis_ink, "expected {utf8_ink} > {sjis_ink}");
+        assert_eq!(
+            metrics
+                .ink_width_encoded(TextEncoding::ShiftJis, &sjis_glyph.face, 0x82a0, 32)
+                .unwrap(),
+            sjis_ink
+        );
+
+        // End-to-end: TextHook translates Shift-JIS "あ" -> UTF-8 "芠芠" (2 wide chars = 4 cells)
+        // during 0x2152 / 0x211f / 0x2119, even when 0x211e installed Shift-JIS kinsoku rules.
+        let hook_bytes = crate::text_hook::TextHook::encode(
+            true,
+            &[],
+            &[],
+            &[("あ", "\u{82a0}\u{82a0}")],
+        );
+        let hook: Arc<dyn TextHookProvider> =
+            Arc::new(crate::text_hook::TextHook::parse(&hook_bytes).unwrap());
+
+        let mut messages = MessageHost::default();
+        messages.set_glyph_metrics(font.metrics());
+        messages.set_record_output(true);
+        messages.set_text_hook(Some(hook));
+
+        let mut code = Vec::new();
+        push_call(&mut code, 0x215d, &[720, 1280, 120, 400, 0, 0, 7, 0]);
+        push_call(&mut code, 0x214e, &[1, 0]);
+        // Install Shift-JIS kinsoku bytes (\x81\x41\x81\x42) via 0x211e on text slot 7.
+        push_call(&mut code, 0x211e, &[2, 0, 0, 7]);
+        // Output Shift-JIS "あ" (\x82\xa0) at text offset 5.
+        push_call(&mut code, 0x2152, &[5, u32::MAX, 0]);
+        // Also measure via 0x211f and 0x2119 on the same Shift-JIS string.
+        push_call(&mut code, 0x211f, &[5, 7]);
+        push_call(&mut code, 0x2119, &[5, 7]);
+        let script = ps2_script(&code, b"\x81\x41\x81\x42\0\x82\xa0\0");
+        let mut vm = Machine::new(&script).unwrap();
+
+        for _ in 0..3 {
+            while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+            let mut hosts = Hosts {
+                messages: Some(&mut messages),
+                ..Hosts::default()
+            };
+            assert!(
+                dispatch::run(Semantics::Root, &mut vm, &mut hosts)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+        let mut input = ActionInput::default();
+        messages
+            .try_record_output(&mut vm, &mut input, Default::default())
+            .unwrap()
+            .unwrap();
+        messages.advance_frame(1000);
+        // Complete yielding 0x2152 now that all glyphs finished revealing.
+        messages
+            .try_record_output(&mut vm, &mut input, Default::default())
+            .unwrap()
+            .unwrap();
+        // Run 0x211f (measure) without erroring on Shift-JIS kinsoku rules -> max count = 4.
+        while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+        {
+            let mut hosts = Hosts {
+                messages: Some(&mut messages),
+                ..Hosts::default()
+            };
+            assert!(
+                dispatch::run(Semantics::Root, &mut vm, &mut hosts)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(vm.state().system_integer(0), Some(1));
+        assert_eq!(vm.state().system_integer(1), Some(4));
+        // Run 0x2119 (encoded_length) -> translated 2 wide chars = 4 cells.
+        while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+        {
+            let mut hosts = Hosts {
+                messages: Some(&mut messages),
+                ..Hosts::default()
+            };
+            assert!(
+                dispatch::run(Semantics::Root, &mut vm, &mut hosts)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert_eq!(vm.state().system_integer(0), Some(4));
+
+        let glyphs = &messages.text(7).unwrap().glyphs;
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs[0].unicode_code && glyphs[1].unicode_code);
+        assert_eq!(glyphs[0].code, 0x82a0);
+        assert_eq!(glyphs[1].code, 0x82a0);
+
+        let objects = font.prepare_objects(&messages).unwrap();
+        assert_eq!(objects.len(), 1);
+        let child_px = &objects[0].children[&0].image.as_ref().unwrap().pixels;
+        assert_eq!(child_px.width(), 31);
+    }
+
+    #[test]
+    fn cvns_msk0_sheet_is_bypassed_for_translated_unicode_glyphs() {
+        use crate::font_library::tests::minimal_ttf_with_box;
+        use cmvs_core::{
+            TextHookProvider,
+            host::image::{DecodeThreads, ImageSource},
+            profile::Semantics,
+            vm::dispatch::{self, Flow, Hosts},
+            vm::machine::{Machine, Step},
+        };
+
+        struct Sheet;
+        impl ImageSource for Sheet {
+            fn read(
+                &mut self,
+                name: &[u8],
+            ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+                assert_eq!(name, b"font.msk");
+                let mut bytes = b"MSK0".to_vec();
+                bytes.extend([16u32, 2, 2].into_iter().flat_map(u32::to_le_bytes));
+                bytes.extend([0, 70, 170, 255]);
+                Ok(Some(bytes))
+            }
+
+            fn decode_threads(&self) -> DecodeThreads {
+                DecodeThreads::default()
+            }
+        }
+
+        // Default font covers U+82a0 ('芠'); MSK0 registers a bitmap tile at the colliding
+        // Shift-JIS code 0x82a0 ('あ').
+        let mut font =
+            FontRenderer::from_bytes(minimal_ttf_with_box("Default", 0x82a0, 500, 700), 0)
+                .unwrap()
+                .with_text_encoding(TextEncoding::ShiftJis);
+        font.add_fallback(minimal_ttf_with_box("Fallback", 'あ' as u16, 150, 150), 0)
+            .unwrap();
+
+        let hook_bytes =
+            crate::text_hook::TextHook::encode(true, &[], &[], &[("あ", "\u{82a0}")]);
+        let hook: Arc<dyn TextHookProvider> =
+            Arc::new(crate::text_hook::TextHook::parse(&hook_bytes).unwrap());
+
+        let run_case = |font: &mut FontRenderer, install_hook: bool| {
+            let mut code = Vec::new();
+            push_call(&mut code, 0x2600, &[2, 0]);
+            push_call(&mut code, 0x2601, &[0x82a0, 0]);
+            push_call(&mut code, 0x24d0, &[0]);
+            push_call(&mut code, 0x24d6, &[0, 0, 2, 0]);
+            push_call(&mut code, 0x24df, &[9, 0]);
+            push_call(&mut code, 0x2000, &[]);
+            let script = ps2_script(&code, b"font.msk\0\x82\xa0\0");
+            let mut vm = Machine::new(&script).unwrap();
+            let mut messages = MessageHost::default();
+            messages.enable_cvns();
+            if install_hook {
+                messages.set_text_hook(Some(Arc::clone(&hook)));
+            }
+            loop {
+                match vm.step().unwrap() {
+                    Step::System { .. } => {
+                        let mut hosts = Hosts {
+                            messages: Some(&mut messages),
+                            window_images: Some(&mut Sheet),
+                            ..Hosts::default()
+                        };
+                        assert_eq!(
+                            dispatch::run(Semantics::Root, &mut vm, &mut hosts).unwrap(),
+                            Some(Flow::Done)
+                        );
+                    }
+                    Step::Yield => break,
+                    Step::Continue => {}
+                }
+            }
+            (
+                messages.text(0).unwrap().glyphs[0].unicode_code,
+                font.prepare_objects(&messages).unwrap(),
+            )
+        };
+
+        let (raw_unicode, raw_objs) = run_case(&mut font, false);
+        let (hook_unicode, hook_objs) = run_case(&mut font, true);
+        assert!(!raw_unicode);
+        assert!(hook_unicode);
+        // Untranslated Shift-JIS 0x82a0 uses the MSK0 bitmap (`[0, 70, 170, 255]`).
+        let raw_px = &raw_objs[0].children[&0].image.as_ref().unwrap().pixels;
+        let raw_alpha: Vec<_> = raw_px
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .collect();
+        assert_eq!(&raw_alpha[14..16], &[0, 70]);
+        assert_eq!(&raw_alpha[20..22], &[170, 255]);
+        // Translated UTF-8 U+82a0 bypasses MSK0 and rasterizes from the vector font instead.
+        assert_ne!(hook_objs[0], raw_objs[0]);
+    }
+
+    #[test]
+    fn font_priority_prefers_default_font_and_invalidates_caches() {
+        use crate::font_library::tests::minimal_ttf_with_box;
+
+        let root = std::env::temp_dir().join(format!(
+            "cmvs-font-priority-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let default_bytes = minimal_ttf_with_box("DefaultCJK", 'A' as u16, 150, 150);
+        let named_bytes = minimal_ttf_with_box("GameFace", 'A' as u16, 600, 700);
+        let named_path = root.join("game_face.ttf");
+        std::fs::write(&named_path, &named_bytes).unwrap();
+
+        let mut font = FontRenderer::from_bytes(default_bytes, 0).unwrap();
+        font.set_user_directory(&root).unwrap();
+        let face_name = font.import_font(&named_path, 0).unwrap();
+        assert_eq!(face_name, b"GameFace");
+
+        let mut glyph = recorded_glyph(u16::from(b'A'));
+        glyph.size = 32;
+        glyph.face = Arc::from(face_name.as_slice());
+
+        let with_game_face = font.rasterize_glyph(&glyph).unwrap();
+        let default_only = font
+            .rasterize_glyph(&RecordedGlyph {
+                face: Arc::from(cmvs_core::host::settings::DEFAULT_FONT_FACE),
+                ..glyph.clone()
+            })
+            .unwrap();
+        assert_ne!(with_game_face, default_only);
+
+        // Enabling font_priority bumps library_generation, invalidates cached glyphs & metrics,
+        // and routes the named face through the default CJK font.
+        font.set_font_priority(true).unwrap();
+        assert!(font.font_priority().unwrap());
+        let with_priority = font.rasterize_glyph(&glyph).unwrap();
+        assert_eq!(with_priority, default_only);
+
+        font.set_font_priority(false).unwrap();
+        assert!(!font.font_priority().unwrap());
+        assert_eq!(font.rasterize_glyph(&glyph).unwrap(), with_game_face);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 

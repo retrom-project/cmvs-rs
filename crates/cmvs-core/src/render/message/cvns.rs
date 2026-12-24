@@ -508,18 +508,65 @@ fn local_sprite_to_scene_object(
 }
 
 #[inline]
-fn is_sjis_lead(b: u8) -> bool {
-    matches!(b, 0x81..=0x9f | 0xe0..=0xfc)
+fn cvns_wide_at(encoding: crate::TextEncoding, bytes: &[u8], i: usize) -> Option<(u16, usize)> {
+    if encoding == crate::TextEncoding::Utf8 {
+        let len = encoding.wide_len(bytes[i])?;
+        let slice = bytes.get(i..i + len)?;
+        if slice[1..].contains(&0) {
+            return None;
+        }
+        let code = encoding.wide_code(slice).ok()?;
+        Some((code, len))
+    } else if encoding.is_lead_byte(bytes[i]) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
+        Some(((u16::from(bytes[i]) << 8) | u16::from(bytes[i + 1]), 2))
+    } else {
+        None
+    }
 }
 
 #[inline]
-fn is_kinsoku_char(code: u16) -> bool {
-    matches!(code, 33089 | 33090 | 33142 | 33144)
+fn is_kinsoku_char(encoding: crate::TextEncoding, code: u16) -> bool {
+    if encoding == crate::TextEncoding::Utf8 {
+        matches!(
+            code,
+            0x3001
+                | 0x3002
+                | 0x300d
+                | 0x300f
+                | 0xff0c
+                | 0xff0e
+                | 0xff01
+                | 0xff1f
+                | 0xff09
+                | 0x3011
+                | 0x300b
+                | 0x201d
+                | 0x2019
+        )
+    } else {
+        matches!(code, 33089 | 33090 | 33142 | 33144)
+    }
 }
 
 #[inline]
-fn punctuation_pause(code: u16, next_pair: Option<u16>) -> usize {
-    if code == 33089 {
+fn punctuation_pause(
+    encoding: crate::TextEncoding,
+    code: u16,
+    next_pair: Option<u16>,
+) -> usize {
+    if encoding == crate::TextEncoding::Utf8 {
+        if matches!(code, 0x3001 | 0xff0c) {
+            1
+        } else if code == 0x3002 {
+            2
+        } else if matches!(next_pair, Some(0x3000)) && code == 0xff01 {
+            3
+        } else if matches!(next_pair, Some(0x3000)) && code == 0xff1f {
+            4
+        } else {
+            0
+        }
+    } else if code == 33089 {
         1
     } else if code == 33090 {
         2
@@ -532,8 +579,29 @@ fn punctuation_pause(code: u16, next_pair: Option<u16>) -> usize {
     }
 }
 
+fn resolve_cvns_display_text<'a>(
+    text_hook: Option<&dyn crate::TextHookProvider>,
+    encoding: crate::TextEncoding,
+    raw: &'a [u8],
+) -> (std::borrow::Cow<'a, [u8]>, crate::TextEncoding) {
+    if let Some(hook) = text_hook
+        && let Some(translated) = hook.resolve_text(encoding, raw)
+    {
+        return (
+            std::borrow::Cow::Owned(translated.into_bytes()),
+            crate::TextEncoding::Utf8,
+        );
+    }
+    (std::borrow::Cow::Borrowed(raw), encoding)
+}
+
 /// Counts lines needed to render `bytes` inside `win` (`sub_443920`) and populates `ruby_lines`.
-pub(crate) fn layout_line_count(win: &CvnsWindow, bytes: &[u8], ruby_lines: &mut [u32; 32]) -> u32 {
+pub(crate) fn layout_line_count(
+    win: &CvnsWindow,
+    encoding: crate::TextEncoding,
+    bytes: &[u8],
+    ruby_lines: &mut [u32; 32],
+) -> u32 {
     let mut x = win.cursor[0];
     let mut line = 0usize;
     let limit = win.line_end();
@@ -558,8 +626,8 @@ pub(crate) fn layout_line_count(win: &CvnsWindow, bytes: &[u8], ruby_lines: &mut
                 }
                 i += 1;
                 while i < bytes.len() && bytes[i] != 0 && bytes[i] != b'/' {
-                    if is_sjis_lead(bytes[i]) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
-                        i += 2;
+                    if let Some((_, len)) = cvns_wide_at(encoding, bytes, i) {
+                        i += len;
                         x += full_step;
                     } else {
                         i += 1;
@@ -569,8 +637,8 @@ pub(crate) fn layout_line_count(win: &CvnsWindow, bytes: &[u8], ruby_lines: &mut
                     i += 1;
                 }
                 while i < bytes.len() && bytes[i] != 0 && bytes[i] != b'}' {
-                    if is_sjis_lead(bytes[i]) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
-                        i += 2;
+                    if let Some((_, len)) = cvns_wide_at(encoding, bytes, i) {
+                        i += len;
                     } else {
                         i += 1;
                     }
@@ -579,11 +647,10 @@ pub(crate) fn layout_line_count(win: &CvnsWindow, bytes: &[u8], ruby_lines: &mut
                     i += 1;
                 }
             }
-            b => {
-                if is_sjis_lead(b) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
-                    let code = (u16::from(b) << 8) | u16::from(bytes[i + 1]);
-                    i += 2;
-                    if x >= limit && (!win.kinsoku || !is_kinsoku_char(code)) {
+            _ => {
+                if let Some((code, len)) = cvns_wide_at(encoding, bytes, i) {
+                    i += len;
+                    if x >= limit && (!win.kinsoku || !is_kinsoku_char(encoding, code)) {
                         x = win.area[0];
                         line += 1;
                     }
@@ -764,6 +831,7 @@ impl CvnsMessageHost {
     fn write_text_to_window(
         &mut self,
         win_idx: usize,
+        encoding: crate::TextEncoding,
         bytes: &[u8],
         animated: bool,
         instant: bool,
@@ -777,9 +845,10 @@ impl CvnsMessageHost {
         let Some(text) = texts[win_idx].as_mut() else {
             return;
         };
+        let unicode_code = encoding == crate::TextEncoding::Utf8;
         let mut ruby_lines = [0u32; 32];
         if win.ruby {
-            let _ = layout_line_count(win, bytes, &mut ruby_lines);
+            let _ = layout_line_count(win, encoding, bytes, &mut ruby_lines);
             if ruby_lines[0] != 0 || win.ruby_always {
                 win.cursor[1] += win.ruby_size;
             }
@@ -850,13 +919,13 @@ impl CvnsMessageHost {
                 let ruby_y = win.cursor[1] - win.ruby_size;
                 i += 1;
                 while i < bytes.len() && bytes[i] != 0 && bytes[i] != b'/' {
-                    if is_sjis_lead(bytes[i]) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
-                        let code = (u16::from(bytes[i]) << 8) | u16::from(bytes[i + 1]);
+                    if let Some((code, len)) = cvns_wide_at(encoding, bytes, i) {
                         push_cvns_glyph(
                             win,
                             text,
                             &face_arc,
                             code,
+                            unicode_code,
                             win.cursor,
                             win.glyph_size as u32,
                             self.text_shadow,
@@ -867,7 +936,7 @@ impl CvnsMessageHost {
                             0,
                         );
                         win.cursor[0] += full_step;
-                        i += 2;
+                        i += len;
                     } else {
                         i += 1;
                     }
@@ -879,9 +948,9 @@ impl CvnsMessageHost {
                 let mut ruby_count = 0i32;
                 let mut scan = ruby_start;
                 while scan < bytes.len() && bytes[scan] != 0 && bytes[scan] != b'}' {
-                    if is_sjis_lead(bytes[scan]) && scan + 1 < bytes.len() && bytes[scan + 1] != 0 {
+                    if let Some((_, len)) = cvns_wide_at(encoding, bytes, scan) {
                         ruby_count += 1;
-                        scan += 2;
+                        scan += len;
                     } else {
                         scan += 1;
                     }
@@ -903,13 +972,13 @@ impl CvnsMessageHost {
                     };
                     let mut r = ruby_start;
                     while r < scan {
-                        if is_sjis_lead(bytes[r]) && r + 1 < scan {
-                            let code = (u16::from(bytes[r]) << 8) | u16::from(bytes[r + 1]);
+                        if let Some((code, len)) = cvns_wide_at(encoding, &bytes[..scan], r) {
                             push_cvns_glyph(
                                 win,
                                 text,
                                 &face_arc,
                                 code,
+                                unicode_code,
                                 [rx_fp >> 10, ruby_y],
                                 win.ruby_size as u32,
                                 self.text_shadow,
@@ -920,7 +989,7 @@ impl CvnsMessageHost {
                                 0,
                             );
                             rx_fp += step_fp;
-                            r += 2;
+                            r += len;
                         } else {
                             r += 1;
                         }
@@ -932,17 +1001,18 @@ impl CvnsMessageHost {
                 }
                 continue;
             }
-            if is_sjis_lead(bytes[i]) && i + 1 < bytes.len() && bytes[i + 1] != 0 {
-                let code = (u16::from(bytes[i]) << 8) | u16::from(bytes[i + 1]);
-                let next_pair = (i + 3 < bytes.len() && is_sjis_lead(bytes[i + 2]))
-                    .then(|| (u16::from(bytes[i + 2]) << 8) | u16::from(bytes[i + 3]));
-                let pause = if bytes.get(i + 2).copied() == Some(0) {
+            if let Some((code, len)) = cvns_wide_at(encoding, bytes, i) {
+                let next_at = i + len;
+                let next_pair = (next_at < bytes.len() && bytes[next_at] != 0)
+                    .then(|| cvns_wide_at(encoding, bytes, next_at).map(|(c, _)| c))
+                    .flatten();
+                let pause = if bytes.get(next_at).copied() == Some(0) {
                     0
                 } else {
-                    punctuation_pause(code, next_pair)
+                    punctuation_pause(encoding, code, next_pair)
                 };
-                i += 2;
-                if win.cursor[0] >= limit && (!win.kinsoku || !is_kinsoku_char(code)) {
+                i = next_at;
+                if win.cursor[0] >= limit && (!win.kinsoku || !is_kinsoku_char(encoding, code)) {
                     win.cursor[0] = win.area[0];
                     win.cursor[1] += line_step;
                     line_idx += 1;
@@ -957,6 +1027,7 @@ impl CvnsMessageHost {
                     text,
                     &face_arc,
                     code,
+                    unicode_code,
                     win.cursor,
                     win.glyph_size as u32,
                     self.text_shadow,
@@ -985,6 +1056,7 @@ impl CvnsMessageHost {
                     text,
                     &face_arc,
                     code,
+                    unicode_code,
                     win.cursor,
                     win.glyph_size as u32,
                     self.text_shadow,
@@ -1000,6 +1072,7 @@ impl CvnsMessageHost {
         win.sync_metadata_to_text(text, false, default_face);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle(
         &mut self,
         call: &mut Call<'_>,
@@ -1007,6 +1080,7 @@ impl CvnsMessageHost {
         output_settings: TextOutputSettings,
         default_face: &[u8],
         screen_size: [i32; 2],
+        text_hook: Option<&dyn crate::TextHookProvider>,
     ) -> Result<Flow, DecodeError> {
         let cmd = call.command;
         let op = cmd + 0x1c00;
@@ -1131,10 +1205,14 @@ impl CvnsMessageHost {
                 let idx = self.require_win_mut(call.pc, op, call.argument(4, "window slot")?)?;
                 let txt_ref = call.argument(8, "text")?;
                 let bytes = call.vm.resolve_string(txt_ref)?;
+                let base_encoding = call.vm.text_encoding();
                 call.complete(0x4008)?;
+                let (display, encoding) =
+                    resolve_cvns_display_text(text_hook, base_encoding, &bytes);
                 self.write_text_to_window(
                     idx,
-                    &bytes,
+                    encoding,
+                    &display,
                     false,
                     true,
                     output_settings,
@@ -1188,11 +1266,15 @@ impl CvnsMessageHost {
                 let idx = self.require_win_mut(call.pc, op, call.argument(4, "window slot")?)?;
                 let txt_ref = call.argument(8, "text")?;
                 let bytes = call.vm.resolve_string(txt_ref)?;
+                let base_encoding = call.vm.text_encoding();
                 call.complete(0x4008)?;
+                let (display, encoding) =
+                    resolve_cvns_display_text(text_hook, base_encoding, &bytes);
                 let mut ruby_lines = [0u32; 32];
                 let count = layout_line_count(
                     self.windows[idx].as_ref().expect("checked"),
-                    &bytes,
+                    encoding,
+                    &display,
                     &mut ruby_lines,
                 );
                 call.vm
@@ -1296,10 +1378,14 @@ impl CvnsMessageHost {
                     self.require_msg_win_mut(call.pc, op, call.argument(4, "message slot")?)?;
                 let txt_ref = call.argument(8, "text")?;
                 let bytes = call.vm.resolve_string(txt_ref)?;
+                let base_encoding = call.vm.text_encoding();
                 call.complete(0x4008)?;
+                let (display, encoding) =
+                    resolve_cvns_display_text(text_hook, base_encoding, &bytes);
                 self.write_text_to_window(
                     w_idx,
-                    &bytes,
+                    encoding,
+                    &display,
                     false,
                     true,
                     output_settings,
@@ -1949,6 +2035,7 @@ impl CvnsMessageHost {
         context: AutoAdvanceContext<'_>,
         output_settings: TextOutputSettings,
         default_face: &[u8],
+        text_hook: Option<&dyn crate::TextHookProvider>,
     ) -> Result<Flow, DecodeError> {
         let cmd = call.command;
         let op = cmd + 0x1c00;
@@ -1985,9 +2072,12 @@ impl CvnsMessageHost {
                 };
                 let skipping = skip_enabled || input.cvns_skip_held() || flags.bypass();
                 if is_first {
+                    let (display, encoding) =
+                        resolve_cvns_display_text(text_hook, call.vm.text_encoding(), &bytes);
                     self.write_text_to_window(
                         w_idx,
-                        &bytes,
+                        encoding,
+                        &display,
                         true,
                         skipping,
                         output_settings,
@@ -2148,6 +2238,7 @@ fn push_cvns_glyph(
     text: &mut TextObject,
     face: &Arc<[u8]>,
     code: u16,
+    unicode_code: bool,
     pos: [i32; 2],
     size: u32,
     shadow: bool,
@@ -2185,6 +2276,7 @@ fn push_cvns_glyph(
         face: face.clone(),
         bold: false,
         revision_alpha: false,
+        unicode_code,
         code,
         position: pos,
         size,
@@ -3091,5 +3183,113 @@ mod tests {
                 .map(GlyphMask::coverage),
             Some([14, 15, 16, 17].as_slice())
         );
+    }
+
+    #[test]
+    fn cvns_text_hook_translates_utf8_layout_kinsoku_and_sets_unicode_code() {
+        struct MockHook;
+        impl crate::TextHookProvider for MockHook {
+            fn font_priority(&self) -> bool {
+                true
+            }
+            fn resolve_text(
+                &self,
+                _encoding: crate::TextEncoding,
+                raw: &[u8],
+            ) -> Option<String> {
+                match raw {
+                    b"\x82\xa0\x82\xa2" => Some("你好，世界。".to_owned()),
+                    b"\x82\xa4" => Some("测试。".to_owned()),
+                    _ => None,
+                }
+            }
+            fn resolve_speaker(
+                &self,
+                _encoding: crate::TextEncoding,
+                _raw: &[u8],
+            ) -> Option<String> {
+                None
+            }
+        }
+
+        let mut host = new_cvns_msg_host(800, 600);
+        host.set_text_hook(Some(Arc::new(MockHook)));
+
+        // Window 0: width 60, glyph_size 24, spacing 0 -> line_end = 36 -> fits 2 full-width
+        // chars per line (x=0, x=24 -> x=48 >= 36), with kinsoku keeping '，'/'。' on the line!
+        exec_msg(&mut host, 0x4d0, &[Arg::Int(0)]);
+        exec_msg(
+            &mut host,
+            0x4d4,
+            &[Arg::Int(0), Arg::Int(0), Arg::Int(0), Arg::Int(60), Arg::Int(200)],
+        );
+        exec_msg(&mut host, 0x4d6, &[Arg::Int(0), Arg::Int(24), Arg::Int(0), Arg::Int(0)]);
+        exec_msg(&mut host, 0x4d9, &[Arg::Int(0), Arg::Int(1)]); // kinsoku on
+
+        // 0x60f: "你好，世界。" -> line 1: "你好，" (kinsoku keeps '，'), line 2: "世界。" -> 2 lines!
+        let st_kinsoku = exec_msg(&mut host, 0x60f, &[Arg::Int(0), Arg::Str(b"\x82\xa0\x82\xa2")]);
+        assert_eq!(st_kinsoku.system_integer(0), Some(2));
+
+        // 0x4df renders translated UTF-8 glyphs with unicode_code = true and BMP scalars.
+        exec_msg(&mut host, 0x4df, &[Arg::Int(0), Arg::Str(b"\x82\xa0\x82\xa2")]);
+        let glyphs = &host.text(0).unwrap().glyphs;
+        let codes: Vec<(u16, bool)> = glyphs.iter().map(|g| (g.code, g.unicode_code)).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ('你' as u16, true),
+                ('好' as u16, true),
+                ('，' as u16, true),
+                ('世' as u16, true),
+                ('界' as u16, true),
+                ('。' as u16, true),
+            ]
+        );
+        // Kinsoku kept '，' on line 0 (y=0) and wrapped '世' to line 1 (y=24).
+        assert_eq!(glyphs[2].position[1], 0);
+        assert_eq!(glyphs[3].position[1], 24);
+        assert_eq!(glyphs[5].position[1], 24);
+
+        // 0x517 on a message box also translates via TextHook, while unmatched stays legacy.
+        exec_msg(
+            &mut host,
+            0x510,
+            &[
+                Arg::Int(0),
+                Arg::Int(1),
+                Arg::Int(0),
+                Arg::Int(0),
+                Arg::Int(200),
+                Arg::Int(100),
+            ],
+        );
+        exec_msg(&mut host, 0x517, &[Arg::Int(0), Arg::Str(b"\x82\xa4")]);
+        exec_msg(&mut host, 0x517, &[Arg::Int(0), Arg::Str(b"\x82\xa6")]);
+        let msg_glyphs = &host.text(1).unwrap().glyphs;
+        assert_eq!(
+            msg_glyphs
+                .iter()
+                .map(|g| (g.code, g.unicode_code))
+                .collect::<Vec<_>>(),
+            vec![
+                ('测' as u16, true),
+                ('试' as u16, true),
+                ('。' as u16, true),
+                (0x82a6, false),
+            ]
+        );
+
+        // Registered MSK0 tile at colliding code '测' (0x6d4b) is bypassed for unicode_code glyphs.
+        let mut msk = b"MSK0".to_vec();
+        msk.extend([16u32, 24, 24].into_iter().flat_map(u32::to_le_bytes));
+        msk.extend(vec![200u8; 24 * 24]);
+        let mut images = MemImages(HashMap::from([(b"ex.msk".to_vec(), msk)]));
+        exec_img(&mut host, &mut images, 0x600, &[Arg::Str(b"ex.msk"), Arg::Int(24)]);
+        exec_msg(&mut host, 0x601, &[Arg::Int(0), Arg::Int('测' as u32)]);
+        let translated_glyph = host.text(1).unwrap().glyphs[0].clone();
+        assert!(host.glyph_mask(&translated_glyph).is_none());
+        let mut fake_legacy = translated_glyph;
+        fake_legacy.unicode_code = false;
+        assert!(host.glyph_mask(&fake_legacy).is_some());
     }
 }

@@ -558,6 +558,7 @@ pub(super) fn draw_line(
         face: std::sync::Arc::from(crate::host::settings::DEFAULT_FONT_FACE),
         bold: false,
         revision_alpha: false,
+        unicode_code: false,
         code: 0,
         position: [0, 0],
         size: SIZE,

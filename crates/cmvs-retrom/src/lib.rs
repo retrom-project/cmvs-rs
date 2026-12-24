@@ -36,6 +36,17 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
+fn parse_retrom_text_hook(
+    bytes: Option<&[u8]>,
+) -> Result<Option<Arc<cmvs_font::text_hook::TextHook>>, Box<dyn Error + Send + Sync>> {
+    let Some(raw) = bytes.filter(|b| !b.is_empty()) else {
+        return Ok(None);
+    };
+    let hook = cmvs_font::text_hook::TextHook::parse(raw)
+        .map_err(|err| format!("CMVS_TEXT_HOOK_INVALID: {err}"))?;
+    Ok(Some(Arc::new(hook)))
+}
+
 fn parse_encoding_policy(value: &str) -> Result<EncodingPolicy, Box<dyn Error + Send + Sync>> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
@@ -104,6 +115,7 @@ impl RetromCmvsEngine {
         scale_filter: Option<String>,
         anti_aliasing: Option<String>,
         render_scale: Option<String>,
+        text_hook: Option<Vec<u8>>,
     ) -> Result<RetromCmvsEngine, JsValue> {
         Self::create(
             font,
@@ -113,6 +125,7 @@ impl RetromCmvsEngine {
             scale_filter.as_deref(),
             anti_aliasing.as_deref(),
             render_scale.as_deref(),
+            text_hook.as_deref(),
         )
         .map_err(js_error)
     }
@@ -574,7 +587,9 @@ impl RetromCmvsEngine {
         scale_filter: Option<&str>,
         anti_aliasing: Option<&str>,
         render_scale: Option<&str>,
+        text_hook: Option<&[u8]>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let parsed_hook = parse_retrom_text_hook(text_hook)?;
         let root = Path::new("/game");
         let fs: Arc<dyn HostFs> = Arc::new(WebFs);
         let encoding_policy = parse_encoding_policy(text_encoding)?;
@@ -586,6 +601,11 @@ impl RetromCmvsEngine {
         )?;
         let profile_id = bootstrap.game.selection.profile.id.clone();
         let font = FontRenderer::from_bytes(font, 0)?.with_text_encoding(bootstrap.encoding);
+        if let Some(hook) = parsed_hook.as_ref() {
+            font.set_font_priority(hook.font_priority())?;
+        }
+        let text_hook_provider: Option<Arc<dyn cmvs_core::TextHookProvider>> =
+            parsed_hook.map(|hook| hook as Arc<dyn cmvs_core::TextHookProvider>);
         let mut session = bootstrap.into_session(
             font,
             SessionConfig {
@@ -595,6 +615,7 @@ impl RetromCmvsEngine {
                 raw_image_cache: Some(RAW_IMAGE_CACHE_BYTES),
                 decoded_image_cache: None,
                 key_bindings: KeyBindingPolicy::Optional,
+                text_hook: text_hook_provider,
                 ..SessionConfig::single_threaded()
             },
         )?;
@@ -666,5 +687,29 @@ mod tests {
         assert!(profiles.iter().any(|p| p == "cmvs-20221105"));
         assert!(profiles.iter().any(|p| p == "cvns-20090203"));
         assert_eq!(profiles.len(), 24);
+    }
+
+    #[test]
+    fn validates_retrom_text_hook_payloads() {
+        assert!(parse_retrom_text_hook(None).unwrap().is_none());
+        assert!(parse_retrom_text_hook(Some(&[])).unwrap().is_none());
+
+        let valid = cmvs_font::text_hook::TextHook::encode(
+            true,
+            &[("アリス", "爱丽丝")],
+            &[],
+            &[("おはよう", "早上好")],
+        );
+        let parsed = parse_retrom_text_hook(Some(&valid))
+            .unwrap()
+            .expect("parsed text hook");
+        assert!(parsed.font_priority());
+        assert!(parsed.is_active());
+
+        let err = parse_retrom_text_hook(Some(b"BAD_MAGIC")).unwrap_err();
+        assert!(
+            err.to_string().starts_with("CMVS_TEXT_HOOK_INVALID:"),
+            "unexpected error: {err}"
+        );
     }
 }

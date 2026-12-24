@@ -102,11 +102,19 @@ fn append(
                 }
             }
             let (start, ruby_y, group_delay) = (x, y.wrapping_sub(text.ruby_size as u32), delay);
+            let unicode_code = encoding == TextEncoding::Utf8;
             let mut base_cells = Vec::new();
             for item in &group.base {
                 if let Some(code) = *item {
-                    last = Some(push(text, code, [x, y], size, settings.outline)?);
-                    let width = output_width(text, code, size, proportional, metrics)?;
+                    last = Some(push(
+                        text,
+                        code,
+                        unicode_code,
+                        [x, y],
+                        size,
+                        settings.outline,
+                    )?);
+                    let width = output_width(encoding, text, code, size, proportional, metrics)?;
                     if proportional {
                         base_cells.push((x, width));
                     }
@@ -126,7 +134,7 @@ fn append(
                     .ruby
                     .iter()
                     .flatten()
-                    .map(|&code| output_width(text, code, ruby_size, true, metrics))
+                    .map(|&code| output_width(encoding, text, code, ruby_size, true, metrics))
                     .collect::<Result<Vec<_>, _>>()?
             } else {
                 Vec::new()
@@ -179,6 +187,7 @@ fn append(
                     last = Some(push(
                         text,
                         code,
+                        unicode_code,
                         [glyph_x, ruby_y],
                         ruby_size,
                         settings.outline,
@@ -215,12 +224,19 @@ fn append(
         }
         let voiced = code == encoding.voiced_mark();
         let gx = if voiced { x.wrapping_sub(size / 5) } else { x };
-        last = Some(push(text, code, [gx, y], size, settings.outline)?);
+        last = Some(push(
+            text,
+            code,
+            encoding == TextEncoding::Utf8,
+            [gx, y],
+            size,
+            settings.outline,
+        )?);
         delay = retime(text, last, delay, interval, instant, settings)?;
         let advance = if voiced {
             (size >> 1).wrapping_sub(size / 5)
         } else if proportional {
-            output_width(text, code, size, true, metrics)?
+            output_width(encoding, text, code, size, true, metrics)?
         } else if wide.is_some() {
             size
         } else {
@@ -233,6 +249,7 @@ fn append(
 }
 
 fn output_width(
+    encoding: TextEncoding,
     text: &TextObject,
     code: u16,
     size: u32,
@@ -242,7 +259,7 @@ fn output_width(
     if proportional {
         metrics
             .ok_or("proportional text requires a font metrics backend")?
-            .advance_width(&text.face, code, size, text.bold)
+            .advance_width_encoded(encoding, &text.face, code, size, text.bold)
     } else {
         Ok(size)
     }
@@ -283,6 +300,7 @@ fn place(
                 return Err("direct ruby groups under line-break rules are not modeled");
             }
             let group = parse_group(encoding, bytes, i + 1)?;
+            let unicode_code = encoding == TextEncoding::Utf8;
             if proportional && x >= limit {
                 new_line(text, &mut line, &mut x, &mut y)?;
             }
@@ -290,8 +308,8 @@ fn place(
                 if !proportional && wraps(encoding, text, code, x, limit)? {
                     new_line(text, &mut line, &mut x, &mut y)?;
                 }
-                push(text, code, [x, y], size, mode)?;
-                let width = output_width(text, code, size, proportional, metrics)?;
+                push(text, code, unicode_code, [x, y], size, mode)?;
+                let width = output_width(encoding, text, code, size, proportional, metrics)?;
                 x = x.wrapping_add(width).wrapping_add(text.spacing[0] as u32);
             }
             i = group.end;
@@ -304,10 +322,10 @@ fn place(
                 metrics.ok_or("direct single-byte text requires a font metrics backend")?;
             let code = (byte as i8 as i16) as u16;
             let width = if proportional {
-                metrics.advance_width(&text.face, code, size, text.bold)?
+                metrics.advance_width_encoded(encoding, &text.face, code, size, text.bold)?
             } else {
                 metrics
-                    .styled_ink_width(&text.face, code, size, text.bold)?
+                    .styled_ink_width_encoded(encoding, &text.face, code, size, text.bold)?
                     .max(size >> 1)
             };
             if x >= limit {
@@ -316,7 +334,14 @@ fn place(
             } else if text.line_break.is_some() {
                 text.layout_scratch[1] = u32::from(code);
             }
-            push(text, code, [x, y], size, mode)?;
+            push(
+                text,
+                code,
+                encoding == TextEncoding::Utf8,
+                [x, y],
+                size,
+                mode,
+            )?;
             x = x.wrapping_add(width).wrapping_add(text.spacing[0] as u32);
             i += 1;
             continue;
@@ -331,9 +356,16 @@ fn place(
         let (gx, advance) = if code == encoding.voiced_mark() {
             (x.wrapping_sub(size / 5), (size >> 1).wrapping_sub(size / 5))
         } else {
-            (x, output_width(text, code, size, proportional, metrics)?)
+            (x, output_width(encoding, text, code, size, proportional, metrics)?)
         };
-        push(text, code, [gx, y], size, mode)?;
+        push(
+            text,
+            code,
+            encoding == TextEncoding::Utf8,
+            [gx, y],
+            size,
+            mode,
+        )?;
         x = x.wrapping_add(advance).wrapping_add(text.spacing[0] as u32);
     }
     text.cursor = [x as i32, y as i32];
@@ -365,13 +397,13 @@ pub(super) fn measure_pixels(
         let width = if proportional {
             metrics
                 .ok_or("proportional text requires a font metrics backend")?
-                .advance_width(&text.face, code, size, text.bold)?
+                .advance_width_encoded(encoding, &text.face, code, size, text.bold)?
         } else if encoding.is_wide_code(code) {
             size
         } else {
             metrics
                 .ok_or("pixel text measurement requires a font metrics backend")?
-                .styled_ink_width(&text.face, code, size, text.bold)?
+                .styled_ink_width_encoded(encoding, &text.face, code, size, text.bold)?
         };
         let advance = width.wrapping_add(text.spacing[0] as u32);
         state.x = state.x.wrapping_add(advance);
@@ -498,7 +530,8 @@ impl AuxiliaryText {
             if proportional {
                 Ok(metrics
                     .ok_or("proportional text requires a font metrics backend")?
-                    .advance_width(&self.face, code, size, false)? as f32)
+                    .advance_width_encoded(encoding, &self.face, code, size, false)?
+                    as f32)
             } else {
                 Ok(if encoding.is_wide_code(code) {
                     size_f
@@ -514,6 +547,7 @@ impl AuxiliaryText {
         let template = AuxiliaryGlyph {
             face: self.face.clone(),
             revision_alpha: self.revision_alpha,
+            unicode_code: encoding == TextEncoding::Utf8,
             code: 0,
             position: [0, 0],
             size,
@@ -777,10 +811,11 @@ pub(crate) fn measure_text(
         })?
         .clone();
     text.ruby_lines = [0; 32];
+    let (display, encoding) = host.resolve_display_text(call.vm.text_encoding(), &bytes);
     let (counts, scratch) = measure_pixels(
-        call.vm.text_encoding(),
+        encoding,
         &text,
-        &bytes,
+        &display,
         host.font_cells.proportional,
         host.glyph_metrics.as_deref(),
     )
@@ -868,10 +903,11 @@ pub(crate) fn auxiliary_text(
         .get(slot)
         .and_then(Option::as_ref)
         .ok_or_else(|| call.error("auxiliary text group does not exist or outside 0..7"))?;
+    let (display, encoding) = host.resolve_display_text(call.vm.text_encoding(), &text);
     let layout = group
         .layout_font_cells(
-            call.vm.text_encoding(),
-            &text,
+            encoding,
+            &display,
             host.font_cells.proportional,
             host.glyph_metrics.as_deref(),
         )
@@ -943,10 +979,11 @@ pub(crate) fn auxiliary_measure(
         .get(slot)
         .and_then(Option::as_ref)
         .ok_or_else(|| call.error("auxiliary text group does not exist or outside 0..7"))?;
+    let (display, encoding) = host.resolve_display_text(call.vm.text_encoding(), &bytes);
     let (counts, scratch) = group
         .measure_font_cells(
-            call.vm.text_encoding(),
-            &bytes,
+            encoding,
+            &display,
             call.command == 0x3bb,
             host.font_cells.proportional,
             host.glyph_metrics.as_deref(),

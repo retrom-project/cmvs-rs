@@ -11,14 +11,31 @@ pub(super) fn line_break_kind(
     code: u16,
 ) -> Result<u8, &'static str> {
     if encoding == TextEncoding::Utf8 {
-        for (kind, bytes) in [(1, &rules.hanging), (2, &rules.inseparable)] {
-            let set =
-                core::str::from_utf8(bytes).map_err(|_| "line-break set is not valid UTF-8")?;
-            if set.chars().any(|ch| u32::from(ch) == u32::from(code)) {
-                return Ok(kind);
+        match (
+            core::str::from_utf8(&rules.hanging),
+            core::str::from_utf8(&rules.inseparable),
+        ) {
+            (Ok(hanging), Ok(inseparable)) => {
+                if hanging.chars().any(|ch| u32::from(ch) == u32::from(code)) {
+                    return Ok(1);
+                }
+                if inseparable
+                    .chars()
+                    .any(|ch| u32::from(ch) == u32::from(code))
+                {
+                    return Ok(2);
+                }
+                return Ok(0);
+            }
+            // Shift-JIS / GBK games install legacy-encoded 0x211e/0x23b8 kinsoku
+            // tables; when translated UTF-8 text is laid out against them, fall
+            // back to standard Unicode no-break punctuation instead of erroring.
+            _ => {
+                return Ok(u8::from(
+                    TextEncoding::Utf8.no_break_codes().contains(&code),
+                ));
             }
         }
-        return Ok(0);
     }
     for (kind, bytes) in [(1, &rules.hanging), (2, &rules.inseparable)] {
         // 0x14005b050 walks two bytes at a time; an odd final byte has the NUL

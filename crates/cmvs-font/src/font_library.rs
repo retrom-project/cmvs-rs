@@ -35,6 +35,9 @@ fn remember_missing(cache: &mut HashSet<Vec<u8>>, face: &[u8]) {
 /// may use different encodings.
 pub struct FontLibrary {
     default: Arc<FontVec>,
+    /// When enabled, `default` takes priority over system/game faces for any
+    /// character it covers (e.g. NotoSansSC for Simplified Chinese translations).
+    font_priority: bool,
     /// Tried in order for characters neither the selected face nor the default covers.
     fallbacks: Vec<Arc<FontVec>>,
     /// Faces whose resolution does not depend on the encoding (handles, imported
@@ -67,6 +70,7 @@ impl FontLibrary {
     pub fn new(default: Arc<FontVec>) -> Self {
         Self {
             default,
+            font_priority: false,
             fallbacks: Vec::new(),
             loaded: HashMap::new(),
             referenced: HashMap::new(),
@@ -379,6 +383,14 @@ impl FontLibrary {
     pub fn add_fallback(&mut self, font: Arc<FontVec>) {
         self.fallbacks.push(font);
     }
+    /// Controls whether the explicit default font takes priority over named game/system faces.
+    pub fn set_font_priority(&mut self, enabled: bool) {
+        self.font_priority = enabled;
+    }
+    /// Returns whether the explicit default font takes priority over named game/system faces.
+    pub fn font_priority(&self) -> bool {
+        self.font_priority
+    }
     /// Resolve each character identically for layout and rasterization. Missing or
     /// unusable selected faces fall back to the explicit default supplied by --font,
     /// then to the added fallbacks; a character none covers uses the default.
@@ -396,6 +408,9 @@ impl FontLibrary {
             let id = font.glyph_id(ch);
             id.0 != 0 && (ch.is_whitespace() || font.outline(id).is_some())
         };
+        if self.font_priority && covers(&self.default) {
+            return (self.default.clone(), self.default.clone(), true);
+        }
         let (font, cacheable) = match self.face(face, encoding) {
             Ok(font) => (font, true),
             Err(err) => (
@@ -1171,5 +1186,32 @@ pub(crate) mod tests {
         assert_eq!(index.get("second"), Some(&(dir.join("b.ttc"), 1)));
         assert!(!index.contains_key("full") && !index.contains_key("legacy"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn font_priority_returns_default_ahead_of_loaded_game_face_when_covered() {
+        let default = Arc::new(FontVec::try_from_vec(minimal_ttf_with_box("Default", 'A' as u16, 400, 600)).unwrap());
+        let game = Arc::new(FontVec::try_from_vec(minimal_ttf_with_box("Game", 'A' as u16, 200, 300)).unwrap());
+        let game_only = Arc::new(FontVec::try_from_vec(minimal_ttf_with_box("GameB", 'B' as u16, 200, 300)).unwrap());
+        let mut library = FontLibrary::with_directories(default.clone(), Vec::new());
+        library.loaded.insert(b"Game".to_vec(), game.clone());
+        library.loaded.insert(b"GameB".to_vec(), game_only.clone());
+
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"Game", TextEncoding::ShiftJis, 'A'),
+            &game
+        ));
+        library.set_font_priority(true);
+        assert!(library.font_priority());
+        // Covered by default -> returns default ahead of loaded game face.
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"Game", TextEncoding::ShiftJis, 'A'),
+            &default
+        ));
+        // Not covered by default -> falls back to the loaded face that covers 'B'.
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"GameB", TextEncoding::ShiftJis, 'B'),
+            &game_only
+        ));
     }
 }

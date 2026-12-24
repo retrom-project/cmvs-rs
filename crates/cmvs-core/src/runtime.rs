@@ -424,6 +424,8 @@ pub struct RuntimeOptions {
     pub decode_cmv_frames: bool,
     /// Host filesystem capability; defaults to [`StdFs`](crate::host::filesystem::StdFs) when enabled.
     pub fs: Option<Arc<dyn HostFs>>,
+    /// Optional external text translation hook consulted before display and layout.
+    pub text_hook: Option<Arc<dyn crate::TextHookProvider>>,
 }
 
 /// A running game session with VM, engine state, and resource services.
@@ -551,6 +553,9 @@ impl Runtime {
         runtime.set_block_unreviewed(options.block_unreviewed);
         runtime.set_skip_auto_resume(options.skip_auto_resume)?;
         runtime.set_decode_cmv_frames(options.decode_cmv_frames);
+        if let Some(hook) = options.text_hook {
+            runtime.set_text_hook(Some(hook));
+        }
         Ok(runtime)
     }
 
@@ -1139,6 +1144,10 @@ impl Runtime {
     /// Install font measurements for text layout before executing text output.
     pub fn set_glyph_metrics(&mut self, metrics: Box<dyn crate::render::message::GlyphMetrics>) {
         self.messages.set_glyph_metrics(metrics);
+    }
+    /// Install or clear an external text translation hook on the message host.
+    pub fn set_text_hook(&mut self, hook: Option<Arc<dyn crate::TextHookProvider>>) {
+        self.messages.set_text_hook(hook);
     }
     /// Gameplay-save slot metadata and menu state.
     pub fn save_menu(&self) -> &SaveMenuHost {

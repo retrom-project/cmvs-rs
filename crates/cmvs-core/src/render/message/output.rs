@@ -23,6 +23,9 @@ pub struct RecordedGlyph {
     pub bold: bool,
     /// Alpha curve selected when the glyph was rasterized.
     pub revision_alpha: bool,
+    /// Whether `code` is a Unicode BMP scalar (`TextEncoding::Utf8`) even when
+    /// the running game uses a legacy encoding such as Shift-JIS or GBK.
+    pub unicode_code: bool,
     pub code: u16,
     pub position: [i32; 2],
     pub size: u32,
@@ -327,6 +330,7 @@ pub(super) fn wraps(
 pub(super) fn push(
     text: &mut TextObject,
     code: u16,
+    unicode_code: bool,
     [x, y]: [u32; 2],
     size: u32,
     outline_mode: u32,
@@ -339,6 +343,7 @@ pub(super) fn push(
         face: text.face.clone(),
         bold: text.bold,
         revision_alpha: text.revision_alpha,
+        unicode_code,
         code,
         position: [x as i32, y as i32],
         size,
@@ -492,9 +497,10 @@ fn append(
                 }
             }
             let (start, ruby_y, group_delay) = (x, y.wrapping_sub(text.ruby_size as u32), delay);
+            let unicode_code = encoding == TextEncoding::Utf8;
             for item in &group.base {
                 if let Some(code) = *item {
-                    last = Some(push(text, code, [x, y], size, settings.outline)?);
+                    last = Some(push(text, code, unicode_code, [x, y], size, settings.outline)?);
                     x = x.wrapping_add(size).wrapping_add(text.spacing[0] as u32);
                 }
                 delay = retime(text, last, delay, interval, instant, settings)?;
@@ -527,6 +533,7 @@ fn append(
                     last = Some(push(
                         text,
                         code,
+                        unicode_code,
                         [ruby_x >> 10, ruby_y],
                         ruby_size,
                         settings.outline,
@@ -558,7 +565,14 @@ fn append(
         }
         let voiced = code == encoding.voiced_mark();
         let gx = if voiced { x.wrapping_sub(size / 5) } else { x };
-        last = Some(push(text, code, [gx, y], size, settings.outline)?);
+        last = Some(push(
+            text,
+            code,
+            encoding == TextEncoding::Utf8,
+            [gx, y],
+            size,
+            settings.outline,
+        )?);
         delay = retime(text, last, delay, interval, instant, settings)?;
         let advance = if voiced {
             (size >> 1).wrapping_sub(size / 5)
@@ -619,11 +633,12 @@ fn place(
                 return Err("direct ruby groups under line-break rules are not modeled");
             }
             let group = parse_group(encoding, bytes, i + 1)?;
+            let unicode_code = encoding == TextEncoding::Utf8;
             for &code in group.base.iter().flatten() {
                 if wraps(encoding, text, code, x, limit)? {
                     new_line(text, &mut line, &mut x, &mut y)?;
                 }
-                push(text, code, [x, y], size, mode)?;
+                push(text, code, unicode_code, [x, y], size, mode)?;
                 x = x.wrapping_add(size).wrapping_add(text.spacing[0] as u32);
             }
             i = group.end;
@@ -636,7 +651,7 @@ fn place(
                 metrics.ok_or("direct single-byte text requires a font metrics backend")?;
             let code = (byte as i8 as i16) as u16;
             let width = metrics
-                .styled_ink_width(&text.face, code, size, text.bold)?
+                .styled_ink_width_encoded(encoding, &text.face, code, size, text.bold)?
                 .max(size >> 1);
             if x >= limit {
                 new_line(text, &mut line, &mut x, &mut y)?;
@@ -644,7 +659,14 @@ fn place(
             } else if text.line_break.is_some() {
                 text.layout_scratch[1] = u32::from(code);
             }
-            push(text, code, [x, y], size, mode)?;
+            push(
+                text,
+                code,
+                encoding == TextEncoding::Utf8,
+                [x, y],
+                size,
+                mode,
+            )?;
             x = x.wrapping_add(width).wrapping_add(text.spacing[0] as u32);
             i += 1;
             continue;
@@ -661,7 +683,14 @@ fn place(
         } else {
             (x, size)
         };
-        push(text, code, [gx, y], size, mode)?;
+        push(
+            text,
+            code,
+            encoding == TextEncoding::Utf8,
+            [gx, y],
+            size,
+            mode,
+        )?;
         x = x.wrapping_add(advance).wrapping_add(text.spacing[0] as u32);
     }
     text.cursor = [x as i32, y as i32];
@@ -735,14 +764,9 @@ impl MessageHost {
             .ok_or_else(|| error(pc, 0x2159, "window without text object"))?
             .clone();
         if initialize {
-            append_layout(
-                vm.text_encoding(),
-                self,
-                &mut candidate,
-                &bytes,
-                flags.skip(),
-            )
-            .map_err(|why| error(pc, 0x2159, why))?;
+            let (display, encoding) = self.resolve_display_text(vm.text_encoding(), &bytes);
+            append_layout(encoding, self, &mut candidate, &display, flags.skip())
+                .map_err(|why| error(pc, 0x2159, why))?;
         }
         let done = !window.hidden && !candidate.glyphs.iter().any(|g| g.active);
         vm.complete_system(SystemResult(0x4010))?;
@@ -783,7 +807,8 @@ impl MessageHost {
                 )
             })?
             .clone();
-        place_layout(vm.text_encoding(), self, &mut candidate, &bytes, None)
+        let (display, encoding) = self.resolve_display_text(vm.text_encoding(), &bytes);
+        place_layout(encoding, self, &mut candidate, &display, None)
             .map_err(|why| error(pc, 0x210b, why))?;
         vm.complete_system(SystemResult(0x4008))?;
         self.texts[index as usize] = Some(candidate);
@@ -815,11 +840,12 @@ impl MessageHost {
             .text(index)
             .ok_or_else(|| error(pc, 0x2154, "window without text object"))?
             .clone();
+        let (display, encoding) = self.resolve_display_text(vm.text_encoding(), &bytes);
         place_layout(
-            vm.text_encoding(),
+            encoding,
             self,
             &mut candidate,
-            &bytes,
+            &display,
             Some(self.output_settings.outline),
         )
         .map_err(|why| error(pc, 0x2154, why))?;
@@ -874,14 +900,9 @@ impl MessageHost {
             .ok_or_else(|| error(pc, op, "message window without text"))?
             .clone();
         if vm.repeat_count() == 0 {
-            append_layout(
-                vm.text_encoding(),
-                self,
-                &mut candidate,
-                &bytes,
-                flags.skip(),
-            )
-            .map_err(|why| error(pc, op, why))?;
+            let (display, encoding) = self.resolve_display_text(vm.text_encoding(), &bytes);
+            append_layout(encoding, self, &mut candidate, &display, flags.skip())
+                .map_err(|why| error(pc, op, why))?;
         }
         let active = candidate.glyphs.iter().any(|g| g.active);
         let skip = command == 0x152 && (flags.skip() || input.skip_held() || flags.bypass());

@@ -61,13 +61,13 @@ impl AuxiliaryText {
             let measured = if proportional {
                 metrics
                     .ok_or("proportional text requires a font metrics backend")?
-                    .advance_width(&self.face, code, raster_size, false)?
+                    .advance_width_encoded(encoding, &self.face, code, raster_size, false)?
             } else if encoding.is_wide_code(code) {
                 raster_size
             } else {
                 metrics
                     .ok_or("pixel text measurement requires a font metrics backend")?
-                    .ink_width(&self.face, code, raster_size)?
+                    .ink_width_encoded(encoding, &self.face, code, raster_size)?
             };
             if measured > i16::MAX as u32 {
                 return Err("auxiliary font width exceeds the native signed word");

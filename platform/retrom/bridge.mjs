@@ -5,11 +5,25 @@ import {createDialogController} from "./dialogs.mjs";
 
 export const abi = "cmvs-host-v1";
 
+export function normalizeTextHook(raw) {
+  if (raw == null) return null;
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+  }
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw).slice().buffer;
+  }
+  throw new Error("CMVS_TEXT_HOOK_INVALID");
+}
+
 export async function create(options) {
   const {canvas, files, readFile, onFailure, onExit} = options;
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
     throw new Error("CMVS_ISOLATION_REQUIRED");
   }
+  const textHook = normalizeTextHook(options.textHook);
   const shared = new SharedArrayBuffer(16 + 4 * 1024 * 1024);
   const state = new Int32Array(shared, 0, 4);
   const data = new Uint8Array(shared, 16);
@@ -126,6 +140,8 @@ export async function create(options) {
       () => dialogs.isOpen(),
     );
     const offscreen = canvas.transferControlToOffscreen();
+    const transfer = [offscreen, font, audio.port];
+    if (textHook) transfer.push(textHook);
     worker.postMessage({
       type: "start",
       files,
@@ -137,9 +153,10 @@ export async function create(options) {
       engineProfile: options.engineProfile || "auto",
       textEncoding: options.textEncoding || "auto",
       font,
+      textHook,
       sampleRate: audio.sampleRate,
       audioPort: audio.port,
-    }, [offscreen, font, audio.port]);
+    }, transfer);
 
     await ready;
     readyState = true;

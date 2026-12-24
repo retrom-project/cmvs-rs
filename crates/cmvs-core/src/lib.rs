@@ -72,9 +72,11 @@ pub mod host;
 pub mod profile;
 pub mod render;
 pub mod runtime;
+pub mod text_hook;
 pub mod vm;
 
 pub use host::TextEncoding;
+pub use text_hook::TextHookProvider;
 
 use std::fmt;
 
