@@ -1007,7 +1007,8 @@ impl FontRenderer {
         self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
-    /// Controls whether the explicit default font takes priority over named game/system faces,
+    /// Controls whether external translation font priority prefers the explicit default
+    /// font over named game/system faces that lack native Simplified Chinese coverage,
     /// bumping the shared library generation to invalidate glyph, metrics, and scene caches.
     pub fn set_font_priority(&self, enabled: bool) -> Result<(), FormatError> {
         self.library
@@ -3058,6 +3059,153 @@ mod tests {
         font.set_font_priority(false).unwrap();
         assert!(!font.font_priority().unwrap());
         assert_eq!(font.rasterize_glyph(&glyph).unwrap(), with_game_face);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn font_priority_probes_sc_coverage_and_rasterizes_incident_strings() {
+        use crate::font_library::{
+            SC_COVERAGE_PROBE,
+            tests::{INCIDENT_ANOMALY_STRINGS, minimal_ttf_with_chars},
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "cmvs-font-priority-sc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut full_sc_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        for text in INCIDENT_ANOMALY_STRINGS {
+            full_sc_chars.extend(text.chars());
+        }
+        let mut default_chars = full_sc_chars.clone();
+        default_chars.extend(['★', 'あ', '日', '本', '語']);
+
+        let mut subset_chars: Vec<char> = SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤', '你', '从', '以', '前', '起']);
+        let jp_chars: Vec<char> = "あいうえお日本語A".chars().collect();
+
+        let default_bytes = minimal_ttf_with_chars("DefaultCJK", &default_chars, 180, 220);
+        let full_sc_bytes = minimal_ttf_with_chars("FullSCFace", &full_sc_chars, 620, 700);
+        let subset_bytes = minimal_ttf_with_chars("SubsetSCFace", &subset_chars, 620, 700);
+        let jp_bytes = minimal_ttf_with_chars("JpOnlyFace", &jp_chars, 620, 700);
+
+        let full_sc_path = root.join("full_sc.ttf");
+        let subset_path = root.join("subset_sc.ttf");
+        let jp_path = root.join("jp_only.ttf");
+        std::fs::write(&full_sc_path, &full_sc_bytes).unwrap();
+        std::fs::write(&subset_path, &subset_bytes).unwrap();
+        std::fs::write(&jp_path, &jp_bytes).unwrap();
+
+        let mut font = FontRenderer::from_bytes(default_bytes, 0)
+            .unwrap()
+            .with_text_encoding(TextEncoding::ShiftJis);
+        font.set_user_directory(&root).unwrap();
+        let full_face = font.import_font(&full_sc_path, 0).unwrap();
+        let subset_face = font.import_font(&subset_path, 0).unwrap();
+        let jp_face = font.import_font(&jp_path, 0).unwrap();
+        assert_eq!(full_face, b"FullSCFace");
+        assert_eq!(subset_face, b"SubsetSCFace");
+        assert_eq!(jp_face, b"JpOnlyFace");
+
+        let unicode_glyph = |face: &[u8], ch: char| RecordedGlyph {
+            code: ch as u16,
+            unicode_code: true,
+            size: 32,
+            face: Arc::from(face),
+            ..recorded_glyph(ch as u16)
+        };
+
+        // Baseline images without font_priority.
+        let default_tai = font
+            .rasterize_glyph(&unicode_glyph(
+                cmvs_core::host::settings::DEFAULT_FONT_FACE,
+                '鲷',
+            ))
+            .unwrap();
+        let full_tai_before = font.rasterize_glyph(&unicode_glyph(&full_face, '鲷')).unwrap();
+        let default_zhe = font
+            .rasterize_glyph(&unicode_glyph(
+                cmvs_core::host::settings::DEFAULT_FONT_FACE,
+                '这',
+            ))
+            .unwrap();
+        let default_a = font
+            .rasterize_glyph(&unicode_glyph(
+                cmvs_core::host::settings::DEFAULT_FONT_FACE,
+                'あ',
+            ))
+            .unwrap();
+        assert_ne!(full_tai_before, default_tai);
+
+        // Enable font_priority=true.
+        font.set_font_priority(true).unwrap();
+
+        // (a) Full-SC named face is preserved; missing rare char '★' still falls back to default.
+        assert_eq!(
+            font.rasterize_glyph(&unicode_glyph(&full_face, '鲷')).unwrap(),
+            full_tai_before
+        );
+        let default_star = font
+            .rasterize_glyph(&unicode_glyph(
+                cmvs_core::host::settings::DEFAULT_FONT_FACE,
+                '★',
+            ))
+            .unwrap();
+        assert_eq!(
+            font.rasterize_glyph(&unicode_glyph(&full_face, '★')).unwrap(),
+            default_star
+        );
+
+        // (b) Subsetted SC named face (missing `鲷`/`邋`/`遢`) is rejected -> uses default CJK font.
+        assert_eq!(
+            font.rasterize_glyph(&unicode_glyph(&subset_face, '这')).unwrap(),
+            default_zhe
+        );
+        assert_eq!(
+            font.rasterize_glyph(&unicode_glyph(&subset_face, '鲷')).unwrap(),
+            default_tai
+        );
+
+        // (c) Non-SC / JP-only named face is rejected -> uses default CJK font.
+        assert_eq!(
+            font.rasterize_glyph(&unicode_glyph(&jp_face, 'あ')).unwrap(),
+            default_a
+        );
+
+        // (d) Incident anomaly strings resolve, measure, and rasterize cleanly on both paths.
+        let metrics = font.metrics();
+        for text in INCIDENT_ANOMALY_STRINGS {
+            for ch in text.chars() {
+                let code = ch as u16;
+                for face in [full_face.as_slice(), subset_face.as_slice()] {
+                    let adv = metrics
+                        .advance_width_encoded(TextEncoding::Utf8, face, code, 32, false)
+                        .unwrap();
+                    let ink = metrics
+                        .ink_width_encoded(TextEncoding::Utf8, face, code, 32)
+                        .unwrap();
+                    assert!(adv > 0, "expected advance > 0 for '{ch}'");
+                    assert!(ink > 0, "expected ink > 0 for '{ch}'");
+                    let img = font.rasterize_glyph(&unicode_glyph(face, ch)).unwrap();
+                    let lit_pixels = img
+                        .pixels()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| px[3] > 0)
+                        .count();
+                    assert!(lit_pixels > 0, "expected non-empty raster for '{ch}'");
+                }
+            }
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
     }

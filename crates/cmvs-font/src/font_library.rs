@@ -2,7 +2,7 @@
 //! `--font` file serves the built-in default face; other faces are found by family name
 //! in the directories `cmvs_native::font_directories` lists for this platform
 //! (Windows/macOS system/user folders and Linux Fontconfig directories).
-use ab_glyph::{Font, FontVec};
+use ab_glyph::{Font, FontVec, VariableFont};
 use cmvs_core::{
     FormatError, TextEncoding,
     format::digest,
@@ -13,10 +13,32 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use crate::MAX_FONT_BYTES;
+
+/// Canonical 24-character Simplified Chinese coverage probe.
+///
+/// Combines high-frequency Simplified Chinese characters with uncommon GB2312/GBK
+/// characters (`鲷`, `邋`, `遢`, `骤`) so subsetted fonts that only bundle common
+/// dialogue glyphs are rejected while complete Pan-CJK / SC fonts are preserved.
+pub const SC_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+];
+
+/// Returns whether `font` natively maps every character in [`SC_COVERAGE_PROBE`].
+pub fn font_supports_simplified_chinese(font: &FontVec) -> bool {
+    SC_COVERAGE_PROBE.iter().all(|&ch| font.glyph_id(ch).0 != 0)
+}
+
+fn load_font_vec(bytes: Vec<u8>, index: u32, err: FormatError) -> Result<Arc<FontVec>, FormatError> {
+    let mut font = FontVec::try_from_vec_and_index(bytes, index).map_err(|_| err)?;
+    let _ = font.set_variation(b"wght", 400.0);
+    Ok(Arc::new(font))
+}
 const MAX_FONT_FILES: usize = 8192;
 const MAX_MISSING_FACES: usize = 1024;
 const FACE_NOT_FOUND: FormatError =
@@ -35,14 +57,17 @@ fn remember_missing(cache: &mut HashSet<Vec<u8>>, face: &[u8]) {
 /// may use different encodings.
 pub struct FontLibrary {
     default: Arc<FontVec>,
-    /// When enabled, `default` takes priority over system/game faces for any
-    /// character it covers (e.g. NotoSansSC for Simplified Chinese translations).
+    /// When enabled, `default` takes priority over system/game faces that do not
+    /// natively cover Simplified Chinese (`SC_COVERAGE_PROBE`), while game/system
+    /// faces covering all probe characters are preserved as primary.
     font_priority: bool,
     /// Tried in order for characters neither the selected face nor the default covers.
     fallbacks: Vec<Arc<FontVec>>,
     /// Faces whose resolution does not depend on the encoding (handles, imported
     /// font names and the built-in default).
     loaded: HashMap<Vec<u8>, Arc<FontVec>>,
+    /// Cached [`font_supports_simplified_chinese`] results keyed by loaded `Arc<FontVec>` address.
+    sc_coverage: HashMap<usize, (Weak<FontVec>, bool)>,
     /// References supplied by the host, including those whose source is unavailable.
     referenced: HashMap<Vec<u8>, ReferencedFace>,
     /// System fonts found by decoded family name; the same bytes may name another
@@ -73,6 +98,7 @@ impl FontLibrary {
             font_priority: false,
             fallbacks: Vec::new(),
             loaded: HashMap::new(),
+            sc_coverage: HashMap::new(),
             referenced: HashMap::new(),
             located: HashMap::new(),
             missing: HashMap::new(),
@@ -109,6 +135,7 @@ impl FontLibrary {
             // User aliases take precedence over both imported and system faces.
             self.loaded.clear();
             self.located.clear();
+            self.sc_coverage.clear();
             if self.unicode_directory.is_some() {
                 self.unicode_names.clear();
             }
@@ -260,10 +287,11 @@ impl FontLibrary {
                 return Err(FormatError("invalid imported font data"));
             }
             let index = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
-            let font = Arc::new(
-                FontVec::try_from_vec_and_index(bytes[4..].to_vec(), index)
-                    .map_err(|_| FormatError("invalid imported font face"))?,
-            );
+            let font = load_font_vec(
+                bytes[4..].to_vec(),
+                index,
+                FormatError("invalid imported font face"),
+            )?;
             self.loaded.insert(face.to_vec(), font.clone());
             return Ok(font);
         }
@@ -313,10 +341,11 @@ impl FontLibrary {
         if bytes.len() > MAX_FONT_BYTES {
             return Err(FormatError("font exceeds 256 MiB limit"));
         }
-        let font = Arc::new(
-            FontVec::try_from_vec_and_index(bytes.clone(), index)
-                .map_err(|_| FormatError("invalid OpenType font or collection face index"))?,
-        );
+        let font = load_font_vec(
+            bytes.clone(),
+            index,
+            FormatError("invalid OpenType font or collection face index"),
+        )?;
         let stored: Vec<_> = index.to_le_bytes().into_iter().chain(bytes).collect();
         let key = imported_key(&stored);
         let directory = self
@@ -383,13 +412,29 @@ impl FontLibrary {
     pub fn add_fallback(&mut self, font: Arc<FontVec>) {
         self.fallbacks.push(font);
     }
-    /// Controls whether the explicit default font takes priority over named game/system faces.
+    /// Controls whether the explicit default font takes priority over named game/system faces
+    /// that lack native Simplified Chinese coverage.
     pub fn set_font_priority(&mut self, enabled: bool) {
         self.font_priority = enabled;
     }
-    /// Returns whether the explicit default font takes priority over named game/system faces.
+    /// Returns whether external translation font priority is enabled.
     pub fn font_priority(&self) -> bool {
         self.font_priority
+    }
+    fn supports_simplified_chinese(&mut self, font: &Arc<FontVec>) -> bool {
+        let key = Arc::as_ptr(font) as usize;
+        if let Some((weak, supported)) = self.sc_coverage.get(&key)
+            && weak
+                .upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, font))
+        {
+            return *supported;
+        }
+        let supported = font_supports_simplified_chinese(font);
+        self.sc_coverage.retain(|_, (weak, _)| weak.strong_count() > 0);
+        self.sc_coverage
+            .insert(key, (Arc::downgrade(font), supported));
+        supported
     }
     /// Resolve each character identically for layout and rasterization. Missing or
     /// unusable selected faces fall back to the explicit default supplied by --font,
@@ -408,9 +453,6 @@ impl FontLibrary {
             let id = font.glyph_id(ch);
             id.0 != 0 && (ch.is_whitespace() || font.outline(id).is_some())
         };
-        if self.font_priority && covers(&self.default) {
-            return (self.default.clone(), self.default.clone(), true);
-        }
         let (font, cacheable) = match self.face(face, encoding) {
             Ok(font) => (font, true),
             Err(err) => (
@@ -419,6 +461,23 @@ impl FontLibrary {
                     || (err == UNREADABLE_NAME && self.missing_unicode.contains(face)),
             ),
         };
+        if self.font_priority
+            && !Arc::ptr_eq(&font, &self.default)
+            && !self.supports_simplified_chinese(&font)
+        {
+            if covers(&self.default) {
+                return (self.default.clone(), self.default.clone(), cacheable);
+            }
+            if covers(&font) {
+                return (font, self.default.clone(), cacheable);
+            }
+            let fallback = self
+                .fallbacks
+                .iter()
+                .find(|fallback| covers(fallback))
+                .unwrap_or(&self.default);
+            return (fallback.clone(), self.default.clone(), cacheable);
+        }
         if covers(&font) {
             return (font.clone(), font, cacheable);
         }
@@ -451,9 +510,11 @@ fn read_font(path: &Path, index: u32) -> Result<Arc<FontVec>, FormatError> {
     if bytes.len() > MAX_FONT_BYTES {
         return Err(FormatError("font exceeds 256 MiB limit"));
     }
-    FontVec::try_from_vec_and_index(bytes, index)
-        .map(Arc::new)
-        .map_err(|_| FormatError("located font is not a supported outline font"))
+    load_font_vec(
+        bytes,
+        index,
+        FormatError("located font is not a supported outline font"),
+    )
 }
 
 /// Decode a legacy face field. The engine's built-in default face is a fixed Shift-JIS
@@ -801,6 +862,157 @@ pub(crate) mod tests {
         font.extend(name);
         font
     }
+
+    /// Minimal self-contained TrueType `sfnt` accepted by `ab_glyph::FontVec`, mapping
+    /// every BMP character in `chars` to a rectangular outline glyph `(0, 0)..(xmax, ymax)`.
+    pub(crate) fn minimal_ttf_with_chars(
+        family: &str,
+        chars: &[char],
+        xmax: i16,
+        ymax: i16,
+    ) -> Vec<u8> {
+        let mut sorted: Vec<u16> = chars
+            .iter()
+            .filter_map(|&ch| u16::try_from(u32::from(ch)).ok())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert!(!sorted.is_empty(), "minimal_ttf_with_chars requires >= 1 BMP char");
+
+        let seg_count = sorted.len() + 1;
+        let seg_count_x2 = (seg_count * 2) as u16;
+        let entry_selector = seg_count.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 2;
+        let range_shift = seg_count_x2 - search_range;
+        let subtable_len = (16 + seg_count * 8) as u16;
+
+        let mut cmap = Vec::new();
+        for v in [0u16, 1] {
+            cmap.extend(v.to_be_bytes());
+        }
+        cmap.extend(3u16.to_be_bytes());
+        cmap.extend(1u16.to_be_bytes());
+        cmap.extend(12u32.to_be_bytes());
+        for v in [
+            4u16,
+            subtable_len,
+            0,
+            seg_count_x2,
+            search_range,
+            entry_selector,
+            range_shift,
+        ] {
+            cmap.extend(v.to_be_bytes());
+        }
+        for &cp in &sorted {
+            cmap.extend(cp.to_be_bytes());
+        }
+        cmap.extend(0xffffu16.to_be_bytes());
+        cmap.extend(0u16.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend(cp.to_be_bytes());
+        }
+        cmap.extend(0xffffu16.to_be_bytes());
+        for &cp in &sorted {
+            let id_delta = 1u16.wrapping_sub(cp) as i16 as u16;
+            cmap.extend(id_delta.to_be_bytes());
+        }
+        cmap.extend(1u16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend(0u16.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        for v in [1i16, 0, 0, xmax, ymax] {
+            glyf.extend(v.to_be_bytes());
+        }
+        glyf.extend(3u16.to_be_bytes());
+        glyf.extend(0u16.to_be_bytes());
+        glyf.extend([0x01u8; 4]);
+        for v in [0i16, xmax, 0, -xmax, 0, 0, ymax, 0] {
+            glyf.extend(v.to_be_bytes());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5f0f_3cf5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[38..40].copy_from_slice(&1000i16.to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for (adv, lsb) in [(500u16, 0i16), (xmax.max(500) as u16, 0i16)] {
+            hmtx.extend(adv.to_be_bytes());
+            hmtx.extend(lsb.to_be_bytes());
+        }
+
+        let mut loca = Vec::new();
+        for off in [0u16, 0, (glyf.len() / 2) as u16] {
+            loca.extend(off.to_be_bytes());
+        }
+
+        let mut maxp = vec![0u8; 32];
+        maxp[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let name = name_table(&[(3, 1, 1, family)]);
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name),
+        ];
+
+        let num_tables = tables.len() as u16;
+        let entry_selector = num_tables.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut sfnt = Vec::new();
+        sfnt.extend(0x0001_0000u32.to_be_bytes());
+        sfnt.extend(num_tables.to_be_bytes());
+        sfnt.extend(search_range.to_be_bytes());
+        sfnt.extend(entry_selector.to_be_bytes());
+        sfnt.extend(range_shift.to_be_bytes());
+
+        let mut offset = 12 + 16 * tables.len();
+        let mut payload = Vec::new();
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(*tag);
+            sfnt.extend(0u32.to_be_bytes());
+            sfnt.extend((offset as u32).to_be_bytes());
+            sfnt.extend((data.len() as u32).to_be_bytes());
+            payload.extend_from_slice(data);
+            let pad = (4 - data.len() % 4) % 4;
+            payload.resize(payload.len() + pad, 0);
+            offset += data.len() + pad;
+        }
+        sfnt.extend(payload);
+        sfnt
+    }
+
+    pub(crate) const INCIDENT_ANOMALY_STRINGS: &[&str] = &[
+        "鲷鱼烧",
+        "邋遢",
+        "【Retrom外置简中】ONScripter-Yuri",
+        "『你从以前起就有一位未婚妻。』",
+        "「…欢迎光临星象馆」",
+    ];
 
     /// Minimal self-contained TrueType `sfnt` accepted by `ab_glyph::FontVec`, mapping
     /// `ch` to a rectangular outline glyph `(0, 0)..(xmax, ymax)` so tests run offline.
@@ -1213,5 +1425,143 @@ pub(crate) mod tests {
             &library.for_character(b"GameB", TextEncoding::ShiftJis, 'B'),
             &game_only
         ));
+    }
+
+    #[test]
+    fn sc_coverage_probe_preserves_full_sc_named_face_and_rejects_subset_or_jp_faces() {
+        let mut incident_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        for text in INCIDENT_ANOMALY_STRINGS {
+            incident_chars.extend(text.chars());
+        }
+        let mut default_chars = incident_chars.clone();
+        default_chars.extend(['★', 'あ', '日', '本', '語', 'A']);
+
+        let default = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars(
+                "DefaultCJK",
+                &default_chars,
+                200,
+                300,
+            ))
+            .unwrap(),
+        );
+        let fallback_only = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars("FallbackExtra", &['☆'], 250, 350))
+                .unwrap(),
+        );
+        let full_sc = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars(
+                "FullSCGame",
+                &incident_chars,
+                600,
+                700,
+            ))
+            .unwrap(),
+        );
+        // Covers common SC chars (`这们说没...头`) + `鱼烧骤` but lacks `鲷` (U+9CB7) / `邋` (U+908B) / `遢` (U+9062).
+        let mut subset_chars: Vec<char> = SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤', '你', '从', '以', '前', '起']);
+        let subset_sc = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars(
+                "SubsetSCGame",
+                &subset_chars,
+                600,
+                700,
+            ))
+            .unwrap(),
+        );
+        // Missing only a single uncommon probe char (`鲷` U+9CB7).
+        let missing_single_chars: Vec<char> = SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&ch| ch != '鲷')
+            .collect();
+        let subset_missing_single = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars(
+                "MissingTai",
+                &missing_single_chars,
+                600,
+                700,
+            ))
+            .unwrap(),
+        );
+        let jp_chars: Vec<char> = "あいうえおアイウエオ日本語A♪".chars().collect();
+        let jp_only = Arc::new(
+            FontVec::try_from_vec(minimal_ttf_with_chars("JpOnlyGame", &jp_chars, 600, 700))
+                .unwrap(),
+        );
+
+        assert!(font_supports_simplified_chinese(&full_sc));
+        assert!(!font_supports_simplified_chinese(&subset_sc));
+        assert!(!font_supports_simplified_chinese(&subset_missing_single));
+        assert!(!font_supports_simplified_chinese(&jp_only));
+
+        let mut library = FontLibrary::with_directories(default.clone(), Vec::new());
+        library.add_fallback(fallback_only.clone());
+        library.loaded.insert(b"FullSC".to_vec(), full_sc.clone());
+        library
+            .loaded
+            .insert(b"SubsetSC".to_vec(), subset_sc.clone());
+        library
+            .loaded
+            .insert(b"MissingTai".to_vec(), subset_missing_single.clone());
+        library.loaded.insert(b"JpOnly".to_vec(), jp_only.clone());
+        library.set_font_priority(true);
+
+        // (a) Named font covering all 24 SC probe chars + incident strings is preserved as primary.
+        for ch in SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .chain("鲷鱼烧邋遢『你从以前起就有一位未婚妻。』".chars())
+        {
+            assert!(
+                Arc::ptr_eq(
+                    &library.for_character(b"FullSC", TextEncoding::ShiftJis, ch),
+                    &full_sc
+                ),
+                "expected FullSC preserved for '{ch}'"
+            );
+        }
+        // Rare missing glyph in FullSC still falls back to default, then added fallback chain.
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"FullSC", TextEncoding::ShiftJis, '★'),
+            &default
+        ));
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"FullSC", TextEncoding::ShiftJis, '☆'),
+            &fallback_only
+        ));
+
+        // (b) Subsetted SC named fonts (missing `鲷`/`邋`/`遢` or even one probe char) are rejected.
+        for face in [b"SubsetSC".as_slice(), b"MissingTai".as_slice()] {
+            for ch in ['这', '们', '鱼', '烧', '鲷', '邋', '遢'] {
+                assert!(
+                    Arc::ptr_eq(
+                        &library.for_character(face, TextEncoding::ShiftJis, ch),
+                        &default
+                    ),
+                    "expected subset face rejected to default for '{ch}'"
+                );
+            }
+        }
+
+        // (c) Non-SC / JP-only named font is rejected and switches to default CJK font.
+        for ch in ['あ', '日', '本', 'A', '这', '鲷'] {
+            assert!(
+                Arc::ptr_eq(
+                    &library.for_character(b"JpOnly", TextEncoding::ShiftJis, ch),
+                    &default
+                ),
+                "expected JP-only face rejected to default for '{ch}'"
+            );
+        }
+        // A glyph absent from default still falls back to the game face cleanly.
+        assert!(Arc::ptr_eq(
+            &library.for_character(b"JpOnly", TextEncoding::ShiftJis, '♪'),
+            &jp_only
+        ));
+
+        // SC coverage probe decisions are cached per loaded face (4 distinct named faces).
+        assert_eq!(library.sc_coverage.len(), 4);
     }
 }
