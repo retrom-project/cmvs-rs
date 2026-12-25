@@ -150,6 +150,9 @@ pub struct AuxiliaryGlyph {
     // Group's +4392 font face.
     pub face: std::sync::Arc<[u8]>,
     pub revision_alpha: bool,
+    /// Whether `code` is a Unicode BMP scalar (`TextEncoding::Utf8`) even when
+    /// the running game uses a legacy encoding such as Shift-JIS or GBK.
+    pub unicode_code: bool,
     /// Glyph character code: in Shift-JIS/GBK, a double-byte pair with the lead byte high or a
     /// sign-extended single byte (`first as i8 as i16 as u16`); in UTF-8, a Unicode BMP scalar.
     // Descriptor word 0 high half.

@@ -432,6 +432,7 @@ fn window(bytes: &[u8], logical_size: [i32; 2]) -> Result<(CvnsWindow, TextObjec
             face: text.face.clone(),
             bold: false,
             revision_alpha: false,
+            unicode_code: false,
             code: (code >> 16) as u16,
             position: [x as i32, y as i32],
             size,

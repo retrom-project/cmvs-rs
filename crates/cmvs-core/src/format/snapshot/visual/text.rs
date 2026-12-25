@@ -104,7 +104,8 @@ pub(crate) fn decode_with_layout(
     let mut glyphs = Vec::with_capacity(count);
     for _ in 0..count {
         let w = r.words::<11>()?;
-        if w[1] & 0xffff != 40 || !(1..=128).contains(&w[6]) {
+        let tag = w[1] & 0xffff;
+        if (tag != 40 && tag != (40 | 0x8000)) || !(1..=128).contains(&w[6]) {
             return Err(FormatError("unsupported snapshot glyph descriptor or size"));
         }
         glyphs.push(RecordedGlyph {
@@ -117,6 +118,7 @@ pub(crate) fn decode_with_layout(
             .into(),
             bold: aw(108) != 0,
             revision_alpha: false,
+            unicode_code: (w[1] & 0x8000) != 0,
             code: (w[1] >> 16) as u16,
             position: [w[4] as i32, w[5] as i32],
             size: w[6],
@@ -272,9 +274,10 @@ pub(crate) fn encode_with_layout(
             return Err(FormatError("unsupported snapshot glyph descriptor or size"));
         }
         let [child, atlas] = glyph.snapshot_indices.unwrap_or([i as u32, i as u32 + 1]);
+        let tag = if glyph.unicode_code { 40 | 0x8000 } else { 40 };
         for word in [
             child,
-            40 | (u32::from(glyph.code) << 16),
+            tag | (u32::from(glyph.code) << 16),
             atlas,
             glyph.gradient,
             glyph.position[0] as u32,
@@ -434,5 +437,66 @@ mod tests {
             super::encode_with_layout(&text, super::SnapshotLayout::CvnsCsp1).unwrap(),
             bytes
         );
+    }
+
+    #[test]
+    fn snapshot_glyph_roundtrips_unicode_code_flag_and_keeps_legacy_bit_identical() {
+        let mut bytes = 3u16.to_le_bytes().to_vec();
+        bytes.extend(196u32.to_le_bytes());
+        bytes.push(0);
+        bytes.extend(1280u32.to_le_bytes());
+        bytes.extend(720u32.to_le_bytes());
+        let mut blocks = [0u8; 512];
+        blocks[104..108].copy_from_slice(&1u32.to_le_bytes());
+        blocks[160..164].copy_from_slice(&148u32.to_le_bytes());
+        bytes.extend(blocks);
+        bytes.extend(2u16.to_le_bytes());
+        // Glyph 0: untranslated Shift-JIS ('あ' = 0x82a0), low word = 40.
+        for word in [
+            0u32,
+            40 | (0x82a0 << 16),
+            1,
+            0,
+            10,
+            20,
+            24,
+            0xffffff,
+            0xffffff,
+            1,
+            0,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+        // Glyph 1: translated Unicode BMP ('你' = 0x4f60), low word = 40 | 0x8000.
+        for word in [
+            1u32,
+            (40 | 0x8000) | (0x4f60 << 16),
+            2,
+            0,
+            34,
+            20,
+            24,
+            0xffffff,
+            0xffffff,
+            1,
+            0,
+        ] {
+            bytes.extend(word.to_le_bytes());
+        }
+
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded.glyphs.len(), 2);
+        assert!(!decoded.glyphs[0].unicode_code);
+        assert_eq!(decoded.glyphs[0].code, 0x82a0);
+        assert!(decoded.glyphs[1].unicode_code);
+        assert_eq!(decoded.glyphs[1].code, 0x4f60);
+        assert_eq!(encode(&decoded).unwrap(), bytes);
+
+        // Reject unsupported flag bits in word 1 (e.g. 0x4000).
+        let mut invalid = bytes.clone();
+        let w1_offset = invalid.len() - 40;
+        let bad_w1: u32 = (40 | 0x4000) | (0x4f60 << 16);
+        invalid[w1_offset..w1_offset + 4].copy_from_slice(&bad_w1.to_le_bytes());
+        assert!(decode(&invalid).is_err());
     }
 }

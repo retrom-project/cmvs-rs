@@ -259,6 +259,47 @@ pub trait GlyphMetrics: std::fmt::Debug + Send {
         }
         self.ink_width(face, code, size)
     }
+
+    /// Encoding-aware cell advance, allowing translated UTF-8 glyphs to be
+    /// measured on a Shift-JIS/GBK session.
+    fn advance_width_encoded(
+        &self,
+        encoding: crate::TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
+        bold: bool,
+    ) -> Result<u32, &'static str> {
+        let _ = encoding;
+        self.advance_width(face, code, size, bold)
+    }
+
+    /// Encoding-aware ink width, allowing translated UTF-8 glyphs to be
+    /// measured on a Shift-JIS/GBK session.
+    fn ink_width_encoded(
+        &self,
+        encoding: crate::TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
+    ) -> Result<u32, &'static str> {
+        let _ = encoding;
+        self.ink_width(face, code, size)
+    }
+
+    /// Encoding-aware styled ink width, allowing translated UTF-8 glyphs to be
+    /// measured on a Shift-JIS/GBK session.
+    fn styled_ink_width_encoded(
+        &self,
+        encoding: crate::TextEncoding,
+        face: &[u8],
+        code: u16,
+        size: u32,
+        bold: bool,
+    ) -> Result<u32, &'static str> {
+        let _ = encoding;
+        self.styled_ink_width(face, code, size, bold)
+    }
 }
 
 /// Rasterizes recorded message and auxiliary-text glyphs into padded RGBA cells.
@@ -317,6 +358,14 @@ impl GlyphMask {
     }
 }
 
+struct TextHookSlot(Arc<dyn crate::TextHookProvider>);
+
+impl std::fmt::Debug for TextHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextHookProvider(..)")
+    }
+}
+
 /// Window, text, and font-slot state updated by message commands.
 ///
 /// Provides layout records for rendering; install [`GlyphMetrics`] before output
@@ -339,6 +388,7 @@ pub struct MessageHost {
     /// Global dword_1401015c0, independently accumulated by 0x2158.
     timed_elapsed: u32,
     glyph_metrics: Option<Box<dyn GlyphMetrics>>,
+    text_hook: Option<TextHookSlot>,
     record_output: bool,
     windows: [Option<MessageWindow>; MESSAGE_WINDOWS],
     texts: [Option<TextObject>; TEXT_OBJECTS],
@@ -494,6 +544,29 @@ impl MessageHost {
     pub fn set_glyph_metrics(&mut self, metrics: Box<dyn GlyphMetrics>) {
         self.glyph_metrics = Some(metrics);
     }
+
+    /// Installs or clears the optional external text translation hook.
+    pub fn set_text_hook(&mut self, hook: Option<Arc<dyn crate::TextHookProvider>>) {
+        self.text_hook = hook.map(TextHookSlot);
+    }
+
+    /// Resolves display text through the installed [`TextHookProvider`], switching
+    /// to [`TextEncoding::Utf8`](crate::TextEncoding::Utf8) only when a translation applies.
+    pub(crate) fn resolve_display_text<'a>(
+        &self,
+        encoding: crate::TextEncoding,
+        raw: &'a [u8],
+    ) -> (std::borrow::Cow<'a, [u8]>, crate::TextEncoding) {
+        if let Some(hook) = self.text_hook.as_ref()
+            && let Some(translated) = hook.0.resolve_text(encoding, raw)
+        {
+            return (
+                std::borrow::Cow::Owned(translated.into_bytes()),
+                crate::TextEncoding::Utf8,
+            );
+        }
+        (std::borrow::Cow::Borrowed(raw), encoding)
+    }
     pub(crate) fn snapshot_preview(
         texts: [Option<TextObject>; TEXT_OBJECTS],
         windows: [Option<MessageWindow>; MESSAGE_WINDOWS],
@@ -552,7 +625,13 @@ impl MessageHost {
     }
 
     /// Returns the CVNS bitmap registered for this character and exact size, if any.
+    ///
+    /// Translated Unicode glyphs (`unicode_code == true`) bypass the Shift-JIS `MSK0`
+    /// bitmap bank so BMP scalars never collide with legacy Shift-JIS tile codes.
     pub fn glyph_mask(&self, glyph: &RecordedGlyph) -> Option<&GlyphMask> {
+        if glyph.unicode_code {
+            return None;
+        }
         self.external_glyphs.glyph(glyph.code, glyph.size)
     }
 
@@ -614,10 +693,18 @@ impl MessageHost {
                     ));
                 }
                 visible_glyphs += 1;
-                let pixels = match self.glyph_mask(glyph) {
-                    Some(mask) => rasterizer.rasterize_bitmap_glyph(glyph, mask)?,
-                    None if self.cvns.is_some() => rasterizer.rasterize_glyph_unscaled(glyph)?,
-                    None => rasterizer.rasterize_glyph(glyph)?,
+                let pixels = if glyph.unicode_code {
+                    if self.cvns.is_some() {
+                        rasterizer.rasterize_glyph_unscaled(glyph)?
+                    } else {
+                        rasterizer.rasterize_glyph(glyph)?
+                    }
+                } else {
+                    match self.glyph_mask(glyph) {
+                        Some(mask) => rasterizer.rasterize_bitmap_glyph(glyph, mask)?,
+                        None if self.cvns.is_some() => rasterizer.rasterize_glyph_unscaled(glyph)?,
+                        None => rasterizer.rasterize_glyph(glyph)?,
+                    }
                 };
                 let mut draw = crate::render::scene::DrawState::default();
                 let logical_side = glyph.size + 4;
@@ -679,6 +766,7 @@ impl MessageHost {
                     face: glyph.face.clone(),
                     bold: false,
                     revision_alpha: glyph.revision_alpha,
+                    unicode_code: glyph.unicode_code,
                     code: glyph.code,
                     position: glyph.position,
                     size: glyph.size,
@@ -771,10 +859,18 @@ impl MessageHost {
         let face = self.default_face();
         let settings = self.output_settings;
         let screen_size = self.screen_size().map(|v| v as i32);
+        let text_hook = self.text_hook.as_ref().map(|slot| slot.0.as_ref());
         let cvns = self
             .cvns
             .get_or_insert_with(|| Box::new(cvns::CvnsMessageHost::default()));
-        cvns.handle(call, &mut self.texts, settings, &face, screen_size)
+        cvns.handle(
+            call,
+            &mut self.texts,
+            settings,
+            &face,
+            screen_size,
+            text_hook,
+        )
     }
 
     pub(crate) fn handle_cvns_image(
@@ -822,6 +918,7 @@ impl MessageHost {
     ) -> Result<crate::vm::dispatch::Flow, DecodeError> {
         let face = self.default_face();
         let settings = self.output_settings;
+        let text_hook = self.text_hook.as_ref().map(|slot| slot.0.as_ref());
         let cvns = self
             .cvns
             .get_or_insert_with(|| Box::new(cvns::CvnsMessageHost::default()));
@@ -833,6 +930,7 @@ impl MessageHost {
             context,
             settings,
             &face,
+            text_hook,
         )
     }
 
@@ -1123,8 +1221,10 @@ impl MessageHost {
         match command {
             0x38b => {
                 let text = call.vm.resolve_string(args[1])?;
+                let (display, encoding) =
+                    self.resolve_display_text(call.vm.text_encoding(), &text);
                 let layout = group
-                    .layout(call.vm.text_encoding(), &text)
+                    .layout(encoding, &display)
                     .map_err(|why| error(pc, opcode, why))?;
                 call.complete(0x4008)?;
                 self.auxiliary_texts[slot]
@@ -1134,8 +1234,10 @@ impl MessageHost {
             }
             0x390 => {
                 let text = call.vm.resolve_string(args[1])?;
+                let (display, encoding) =
+                    self.resolve_display_text(call.vm.text_encoding(), &text);
                 let [lines, widest, last] = group
-                    .measure(call.vm.text_encoding(), &text)
+                    .measure(encoding, &display)
                     .map_err(|why| error(pc, opcode, why))?;
                 call.complete(0x4008)?;
                 for (index, value) in [(0, lines), (1, widest), (4, last)] {
@@ -2005,7 +2107,8 @@ impl MessageHost {
                 "text count needs an existing text object in slots 0..11",
             ));
         }
-        let count = output::encoded_length(call.vm.text_encoding(), &bytes).map_err(fail)?;
+        let (display, encoding) = self.resolve_display_text(call.vm.text_encoding(), &bytes);
+        let count = output::encoded_length(encoding, &display).map_err(fail)?;
         call.complete(0x4008)?;
         call.vm
             .state_mut()
@@ -2025,8 +2128,8 @@ impl MessageHost {
         let text = self
             .text(index)
             .ok_or_else(|| fail("text layout needs an existing text object in slots 0..11"))?;
-        let (flags, counts) =
-            output::ruby_layout(call.vm.text_encoding(), text, &bytes).map_err(fail)?;
+        let (display, encoding) = self.resolve_display_text(call.vm.text_encoding(), &bytes);
+        let (flags, counts) = output::ruby_layout(encoding, text, &display).map_err(fail)?;
         // This wrapper passes a 64-byte stack buffer at rsp+0x40, followed by the
         // /GS cookie at rsp+0x80. Output's separate call uses the object's 32 flags.
         if flags[16..].iter().any(|&marked| marked != 0) {
@@ -2060,8 +2163,9 @@ impl MessageHost {
                 "text object index outside 0..11 or without an object sets an unmodeled flag",
             )
         })?;
-        let (counts, scratch) = measure::measure(call.vm.text_encoding(), text, &bytes)
-            .map_err(|e| error(pc, 0x211f, e))?;
+        let (display, encoding) = self.resolve_display_text(call.vm.text_encoding(), &bytes);
+        let (counts, scratch) =
+            measure::measure(encoding, text, &display).map_err(|e| error(pc, 0x211f, e))?;
         call.complete(0x4008)?;
         self.texts[index]
             .as_mut()

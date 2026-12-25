@@ -41,7 +41,7 @@ rodio = { version = "=0.23.0", default-features = false }
 lewton = "=0.10.2"
 png = "=0.18.1"
 tempfile = { version = "=3.27.0", default-features = false }
-ab_glyph = { version = "=0.2.32", default-features = false, features = ["std"] }
+ab_glyph = { version = "=0.2.32", default-features = false, features = ["std", "variable-fonts", "gvar-alloc"] }
 
 [profile.release]
 lto = "thin"

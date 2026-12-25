@@ -109,6 +109,8 @@ pub struct SessionConfig {
     pub decoded_image_cache: Option<usize>,
     /// How `key.cfg` bindings are loaded.
     pub key_bindings: KeyBindingPolicy,
+    /// Optional external text translation hook consulted before display and layout.
+    pub text_hook: Option<Arc<dyn cmvs_core::TextHookProvider>>,
 }
 
 impl SessionConfig {
@@ -149,6 +151,7 @@ impl SessionConfig {
             raw_image_cache: None,
             decoded_image_cache: Some(64 << 20),
             key_bindings: KeyBindingPolicy::Optional,
+            text_hook: None,
         }
     }
 }
@@ -274,6 +277,7 @@ impl GameBootstrap {
                 skip_auto_resume: config.skip_auto_resume,
                 decode_cmv_frames: config.decode_cmv_frames,
                 fs: Some(Arc::clone(&self.fs)),
+                text_hook: config.text_hook,
                 ..Default::default()
             },
         )?;

@@ -357,6 +357,7 @@ async function start(message) {
     undefined,
     undefined,
     undefined,
+    message.textHook ? new Uint8Array(message.textHook) : undefined,
   );
   engine.set_random_seed(Date.now() >>> 0);
   updateSaveClockIfNeeded();
